@@ -116,7 +116,9 @@ can:
 
 - answer its questions inline, the same as from a notification;
 - send it a message: it answers an open question if there's exactly one,
-  otherwise it queues until the agent runs `dawg inbox`. An agent in herdr
+  otherwise it queues until the agent runs `dawg inbox`. A question closes
+  when the agent stops waiting on it, and `dawg ask` won't send a new one
+  while messages are queued. An agent in herdr
   that's idle and isn't waiting on `dawg inbox -w` gets it typed into its
   terminal, marked as coming from the inbox so it stays in away mode;
 - turn its texts off or on, and archive it.

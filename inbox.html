@@ -697,7 +697,8 @@ function renderAsk(x, t) {
       submit(picks.map(p => p.option ? p : {option: "message", text: p.text}))}, "Send answers")));
   }
   card.append(err);
-  const status = x.answers ? "answered" : x.open ? `expires ${clock(x.expires)}` : "expired";
+  const status = x.answers ? "answered" : x.open ? `expires ${clock(x.expires)}`
+    : x.expires * 1000 > Date.now() ? "closed: the agent moved on" : "expired";
   card.append(el("div", {class: "meta"}, `${clock(x.ts)} · ${status}`));
   return card;
 }

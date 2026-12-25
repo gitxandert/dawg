@@ -171,6 +171,11 @@ dawg ask -T <id> -t "<project>" -g codex --text --handoff -e 3600 "Question?" [O
   the user in the terminal.
 - The user may answer from the phone or from the inbox page; the output is
   the same either way.
+- Exit 5 means nothing was sent, because the user has messages queued for
+  you. Run `dawg inbox -T <id>`, act on them, and ask again only if the
+  question still stands.
+- Never chain `dawg inbox` and `dawg ask` in one background command: it marks
+  the messages read, but you don't see them until the ask is answered.
 - Exit 3 means it expired unanswered. Send at most one follow-up, then stop
   and wait for the terminal.
 - `-e` is the expiry in seconds. Use longer (e.g. `14400`) if the user said
@@ -212,6 +217,5 @@ Add `-l timeSensitive` only when it needs attention right now.
   (`ping`, `uptime`, `disk`, `memory`, ...): tapping it runs that command.
 - Never send secrets, tokens, or large code dumps. Notifications pass through
   a third-party push server.
-- An abandoned `ask` stays tappable on the phone until it expires, and nobody
-  reads that reply. If you stop waiting on one, tell the user so they don't
-  answer it.
+- Stopping a `dawg ask -w` closes its question. Anything the user sends after
+  that queues for `dawg inbox`.

@@ -225,7 +225,12 @@ def purge_old(keep_days, thread_keep_days):
 
 def ask_open(rid):
     req = load_request(rid)
-    return bool(req) and not ans_path(rid).exists() and time.time() < req["expires"]
+    return bool(req) and not ans_path(rid).exists() and time.time() < req["expires"] and not abandoned(req)
+
+
+def abandoned(req):
+    """Whether the `dawg ask -w` waiting on req was stopped, so nobody would read an answer."""
+    return bool(req.get("waiter")) and not proc_alive(req["waiter"])
 
 
 def record_answers(rid, req, answers):
@@ -239,7 +244,8 @@ def record_answers(rid, req, answers):
             meta["open_asks"] = [r for r in meta["open_asks"] if r != rid]
             meta["status"] = "busy"  # the agent has its answer and is back at work
         post(tid, {"kind": "answer", "from": "user", "rid": rid, "answers": answers,
-                   "handoff": bool(req.get("handoff"))}, answered)
+                   # With nobody waiting on the ask, the answer queues like a message.
+                   "handoff": bool(req.get("handoff")) or req.get("waiter", "") is None}, answered)
     return ans
 
 
@@ -477,10 +483,14 @@ def agent_process():
     return None, None
 
 
+def proc_id(pid):
+    """'pid:starttime', which stays unique when the pid is reused."""
+    return f"{pid}:" + Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
 def proc_alive(proc):
-    pid, start = proc.split(":")
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start
+        return proc_id(proc.split(":")[0]) == proc
     except (OSError, IndexError):
         return False
 
@@ -2122,7 +2132,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": answers}, 400)
             with answer_lock:
                 if not ask_open(rid):
-                    return self.send_json({"error": "Already answered or expired."}, 409)
+                    return self.send_json({"error": "Already answered, or the agent stopped waiting on it."}, 409)
                 ans = record_answers(rid, req, answers)
             run_answer_actions(rid, req, ans, settings["max_output"])
             return self.send_json({"answered": rid})
@@ -2295,6 +2305,9 @@ class Handler(BaseHTTPRequestHandler):
             body = f'{head}{"<hr>".join(parts)}<p class="muted">Answered at {fmt_time(ans["answered_at"])}</p>'
         elif time.time() > req["expires"]:
             body = f'{head}<div class="msg">{e(qs[0]["message"])}</div><p class="bad">Expired at {fmt_time(req["expires"])}.</p>'
+        elif abandoned(req):
+            body = (f'{head}<div class="msg">{e(qs[0]["message"])}</div><p class="bad">The agent stopped '
+                    f'waiting on this question. Send it a message from the inbox instead.</p>')
         else:
             draft = load_draft(rid, len(qs))
             pos = draft["pos"]
@@ -2330,7 +2343,7 @@ class Handler(BaseHTTPRequestHandler):
         with answer_lock:
             if load_answer(rid):
                 return self.show_request(rid, '<div class="card bad">Already answered.</div>')
-            if time.time() > req["expires"]:
+            if not ask_open(rid):
                 return self.show_request(rid)
             draft = load_draft(rid, len(qs))
             if form.get("back"):
@@ -2441,10 +2454,17 @@ def ask(args):
     if args.handoff and (thread_agent(meta).get("kind") != "codex"
                          or not (meta.get("herdr") or {}).get("pane")):
         sys.exit("dawg ask: --handoff needs a Codex agent running in herdr")
+    # The user may already have said what this asks.
+    if meta["id"] != NOTIFICATIONS and queued_count(meta["id"]):
+        print("dawg ask: not sent, because the user has messages waiting for you. Read them first, "
+              "then ask again if you still need to.", file=sys.stderr)
+        queued_hint(meta["id"])
+        return 5
     rid = secrets.token_hex(16)
     now = time.time()
     req = {"id": rid, "title": args.title, "questions": qs,
            "allow_text": args.text, "handoff": args.handoff,
+           "waiter": proc_id(os.getpid()) if args.wait else None,
            "created": now, "expires": now + args.expires}
     req["thread"] = meta["id"]
     write_json(req_path(rid), req)
