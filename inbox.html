@@ -115,20 +115,21 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h2{margin:0 0 10px;font-size:calc(18px*var(--ts,1))}
 dialog label{display:block;font-size:calc(13px*var(--ts,1));color:var(--muted);margin:10px 0 4px}
 dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
-#termOut{height:55vh;overflow:auto;font:calc(12px*var(--ts,1))/1.3 ui-monospace,Menlo,monospace;margin:0;background:#111;color:#ddd}
+#termOut{flex:0 1 55vh;min-height:6em;overflow:auto;font:calc(12px*var(--ts,1))/1.3 ui-monospace,Menlo,monospace;margin:0;background:#111;color:#ddd}
 #termOut div{min-height:1.3em} #termOut .rule{white-space:pre;overflow:hidden}
-#termDlg,#actDlg{width:min(900px,96vw)}
+#termDlg,#actDlg{width:min(900px,96vw);max-height:calc(100dvh - 16px)}
+#termDlg[open],#actDlg[open]{display:flex;flex-direction:column}  /* the output shrinks, so Done stays on screen */
 .live{display:flex;gap:8px;align-items:center;text-align:left;border-radius:0;background:var(--card);border-top:1px solid var(--line);padding:8px 14px;font-size:calc(13px*var(--ts,1))}
 .live[hidden]{display:none} .live .dot{margin:0;width:8px;height:8px}
 .live .what{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .live .t,.live .n{color:var(--muted);flex:none}
 .dot.working{background:var(--busy);animation:pulse 1.6s infinite} .dot.finished{background:var(--ok)}
-#actAgents{max-height:28vh;overflow-y:auto;border-bottom:1px solid var(--line);margin-bottom:8px;padding:0 10px 6px 0}
+#actAgents{flex:none;max-height:28vh;overflow-y:auto;border-bottom:1px solid var(--line);margin-bottom:8px;padding:0 10px 6px 0}
 #actAgents[hidden]{display:none}
 #actAgents button{display:flex;gap:8px;width:100%;text-align:left;background:none;padding:6px 8px} #actAgents button.sel{background:var(--bubble)}
 #actAgents .sub{padding-left:26px} #actAgents .body{flex:1;min-width:0}
 #actAgents .body>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #actAgents small,#actAgents .t{color:var(--muted);font-size:calc(12px*var(--ts,1))}
-#actSteps{height:50vh;overflow-y:auto;padding-right:10px;font-size:calc(14px*var(--ts,1))}
+#actSteps{flex:0 1 50vh;min-height:6em;overflow-y:auto;padding-right:10px;font-size:calc(14px*var(--ts,1))}
 .step{margin:2px 0;padding:3px 0} .step summary{cursor:pointer;display:flex;gap:8px;align-items:baseline;overflow-wrap:anywhere}
 .step summary::-webkit-details-marker{display:none}
 .step .mark{flex:none;width:1.1em;text-align:center;color:var(--ok)} .step .what{flex:1;min-width:0} .step .t{color:var(--muted);font-size:calc(12px*var(--ts,1));flex:none}
