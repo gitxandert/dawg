@@ -22,8 +22,8 @@ every thread with its status, shows its messages and asks, answers asks
 inline, queues messages for the agent, mutes a thread's texts, and starts
 new agents in herdr. For agents in herdr it also shows and switches their
 mode, and mirrors menus in their terminal (such as a plan's approval) into
-the thread, where picking an option presses it in the terminal. For Claude
-agents it shows what they and their subagents are doing, step by step.
+the thread, where picking an option presses it in the terminal. It also
+shows what Claude and Codex agents and their subagents are doing, step by step.
 
 Files:
   ~/.config/dawg/actions.toml   documented action keys -> fixed commands
@@ -610,15 +610,23 @@ def status_text(data):
     return " · ".join(p for p in parts if p)
 
 
+@functools.lru_cache(maxsize=1024)
+def codex_head(path):
+    """The first record of a Codex session log: its id, and for a subagent's log its parent."""
+    with open(path, "rb") as f:
+        return json.loads(f.readline()).get("payload") or {}
+
+
 def codex_rollout(proc):
-    """The session log a running Codex process is writing."""
+    """The session log a running Codex process is writing, not counting its subagents' logs."""
     found = []
     try:
         for fd in Path(f"/proc/{proc.split(':')[0]}/fd").iterdir():
             target = os.readlink(fd)
             if target.startswith(str(CODEX_SESSIONS.resolve())) and Path(target).name.startswith("rollout-"):
-                found.append(Path(target))
-    except OSError:
+                if not codex_head(Path(target)).get("parent_thread_id"):
+                    found.append(Path(target))
+    except (OSError, ValueError):  # ValueError: the log's first line isn't written yet
         pass
     return max(found, key=lambda f: f.stat().st_mtime, default=None)
 
@@ -733,9 +741,9 @@ def agent_flags(kind, model, effort):
 
 # ---------------------------------------------------------------- activity
 #
-# What a Claude agent and its subagents are doing, step by step, read from the
-# logs Claude Code keeps: one per session, and one per subagent in a folder
-# beside it. The format is undocumented, so callers must survive it changing.
+# What an agent and its subagents are doing, step by step, read from the logs
+# Claude Code and Codex keep: one per session, and one per subagent. Neither
+# format is documented, so callers must survive them changing.
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 LOG_TAIL = 16 * 1024 * 1024  # shortcut: only the end of a long log is read; page back if older steps matter
@@ -743,11 +751,17 @@ MAX_STEPS = 150
 
 
 def session_log(meta):
-    """The log of the Claude session behind a thread, if there is one."""
+    """The log of the session behind a thread, if there is one."""
     sid = (meta.get("usage") or {}).get("session_id") or ""
-    if thread_agent(meta).get("kind") != "claude" or not re.fullmatch(r"[0-9a-f-]{36}", sid):
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid):
         return None
-    return next(CLAUDE_PROJECTS.glob(f"*/{sid}.jsonl"), None)
+    logs = {"claude": lambda: CLAUDE_PROJECTS.glob(f"*/{sid}.jsonl"),
+            "codex": lambda: CODEX_SESSIONS.glob(f"*/*/*/rollout-*-{sid}.jsonl")}
+    return next(logs.get(thread_agent(meta).get("kind"), lambda: iter(()))(), None)
+
+
+def is_codex(log):
+    return log.is_relative_to(CODEX_SESSIONS)
 
 
 def clip(text, limit=8000):
@@ -795,19 +809,33 @@ def step_output(content):
     return clip("\n".join(b.get("text") or f"[{b.get('type')}]" for b in content or []))
 
 
-@functools.lru_cache(maxsize=64)
-def parse_log(path, _mtime, _size):
-    """{"steps", "open", "last", "cut"} from a log; open means its last turn hasn't ended."""
+def log_records(path):
+    """The records in the end of a log, and whether that leaves out its start."""
     with open(path, "rb") as f:
         start = max(0, f.seek(0, 2) - LOG_TAIL)
         f.seek(start)
         lines = f.read().splitlines()[1 if start else 0:]
-    steps, tools, turn, is_open, ts = [], {}, None, False, 0
+    out = []
     for line in lines:
-        try:
-            x = json.loads(line)
-        except ValueError:  # the last line can be half-written
-            continue
+        with contextlib.suppress(ValueError):  # the last line can be half-written
+            out.append(json.loads(line))
+    return out, bool(start)
+
+
+def log_summary(steps, tools, turn, is_open, last, cut):
+    """What's shown of a log. tools are the calls without a result: running only if in the open turn."""
+    for step in tools.values():
+        step.pop("args", None)
+        if step["turn"] != turn or not is_open:
+            step["state"] = "stopped"
+    return {"steps": steps[-MAX_STEPS:], "open": is_open, "last": last,
+            "cut": cut or len(steps) > MAX_STEPS}
+
+
+def parse_claude(path):
+    records, cut = log_records(path)
+    steps, tools, turn, is_open, ts = [], {}, None, False, 0
+    for x in records:
         role, msg = x.get("type"), x.get("message")
         if role not in ("user", "assistant") or not isinstance(msg, dict):
             continue
@@ -845,12 +873,85 @@ def parse_log(path, _mtime, _size):
             else:
                 continue
             steps.append(step)
-    for step in tools.values():  # never got a result
-        step.pop("args")
-        if step["turn"] != turn:
-            step["state"] = "stopped"
-    return {"steps": steps[-MAX_STEPS:], "open": is_open, "last": ts,
-            "cut": bool(start) or len(steps) > MAX_STEPS}
+    return log_summary(steps, tools, turn, is_open, ts, cut)
+
+
+def codex_call(name, text):
+    """(title, input) of a Codex tool call. Most are a script that runs commands or edits files."""
+    try:
+        args = json.loads(text)
+    except ValueError:
+        args = None
+    if isinstance(args, dict) and "cmd" not in args:
+        if str(args.get("message", "")).startswith("gAAAA"):  # a subagent's task is logged encrypted
+            del args["message"]
+        title = {"spawn_agent": f"Start subagent: {args.get('task_name', '')}", "wait_agent": "Wait for subagents",
+                 "wait": "Wait for a running command"}.get(name) or step_title(name, args)
+        return title, step_input(args)
+    commands = [re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m[1], m[1]), m[2]) for m in
+                re.finditer(r"""\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", text, re.S)]
+    files = [Path(f.strip()).name for f in re.findall(r"\*\*\* (?:Update|Add|Delete) File: ([^\n\\]+)", text)]
+    did = [" ".join(c.split())[:120] for c in commands] + [f"Edit {f}" for f in files]
+    title = did[0] + (f" (+{len(did) - 1} more)" if len(did) > 1 else "") if did else "Run a script"
+    return title, clip("\n".join(commands) if commands and not files else text)
+
+
+def parse_codex(path):
+    records, cut = log_records(path)
+    # A subagent's log can open with a copy of its parent's.
+    own = codex_head(path).get("subagent_history_start_ordinal") or 0
+    steps, tools, turn, is_open, ts = [], {}, None, False, 0
+    for x in records:
+        p = x.get("payload") or {}
+        kind, item = p.get("type"), p.get("item") or {}
+        if x.get("ordinal", own) < own or not x.get("timestamp"):
+            continue
+        ts = datetime.fromisoformat(x["timestamp"]).timestamp()
+        step = {"id": item.get("id") or p.get("call_id") or f"{kind}-{ts}", "ts": ts}
+        if kind == "task_started":
+            turn, is_open = p.get("turn_id"), True
+            continue
+        if kind in ("task_complete", "turn_aborted"):
+            is_open = False
+            if kind == "task_complete":
+                continue
+            step.update(kind="note", text="Interrupted")
+        elif kind in ("custom_tool_call", "function_call"):
+            title, given = codex_call(p.get("name"), p.get("input") or p.get("arguments") or "")
+            step.update(kind="tool", title=title, state="running", turn=turn, input=given, diff=[], output="")
+            tools[step["id"]] = step
+        elif kind in ("custom_tool_call_output", "function_call_output"):
+            if done := tools.pop(p.get("call_id"), None):
+                done.update(state="failed" if done.pop("failed", False) else "done", end=ts,
+                            output=step_output(p.get("output")))
+            continue
+        elif item.get("type") in ("CommandExecution", "FileChange"):
+            # What a script did is logged while its call is still open.
+            if tools:
+                call = next(reversed(tools.values()))
+                call["failed"] = call.get("failed") or bool(item.get("exit_code")) or item.get("status") == "failed"
+                for name, change in (item.get("changes") or {}).items():
+                    diff = change.get("unified_diff")
+                    mark = "-" if change.get("type") == "delete" else "+"
+                    call["diff"] = [*call["diff"], f"@@ {name}", *(
+                        diff.splitlines() if diff else [mark + y for y in (change.get("content") or "").splitlines()])][:400]
+            continue
+        elif item.get("type") in ("AgentMessage", "UserMessage", "Plan", "Reasoning"):
+            text = item.get("text") or "\n".join(
+                item.get("summary_text") or [b["text"] for b in item.get("content") or [] if b.get("text")])
+            if not text:  # reasoning usually has none
+                continue
+            step.update(kind={"UserMessage": "prompt", "Reasoning": "thinking"}.get(item["type"], "text"), text=clip(text))
+        else:
+            continue
+        steps.append(step)
+    return log_summary(steps, tools, turn, is_open, ts, cut)
+
+
+@functools.lru_cache(maxsize=64)
+def parse_log(path, _mtime, _size):
+    """{"steps", "open", "last", "cut"} from a log; open means its last turn hasn't ended."""
+    return parse_codex(path) if is_codex(path) else parse_claude(path)
 
 
 def read_steps(path):
@@ -880,24 +981,49 @@ def proc_started(proc):
     return time.time() - uptime + int(proc.split(":")[1]) / os.sysconf("SC_CLK_TCK")
 
 
+def codex_subagents(log):
+    """Logs of a Codex session's subagents, by id. They share its session_id, at any depth."""
+    sid, out = codex_head(log).get("id"), {}
+    for path in CODEX_SESSIONS.glob("*/*/*/rollout-*.jsonl"):
+        with contextlib.suppress(OSError, ValueError):
+            head = codex_head(path)
+            if head.get("parent_thread_id") and head.get("session_id") == sid:
+                out[head["id"]] = path
+    return out
+
+
+def subagent_log(log, agent):
+    if is_codex(log):
+        return codex_subagents(log).get(agent)
+    path = log.with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+    return path if re.fullmatch(r"[A-Za-z0-9_-]+", agent) and path.exists() else None
+
+
 def subagents(meta, log, working):
     """The session's subagents, running ones first, then the latest."""
     proc, out = thread_agent(meta).get("proc"), []
     alive = proc_alive(proc) if proc else working
     since = proc_started(proc) if proc and alive else 0
-    for path in log.with_suffix("").glob("subagents/agent-*.jsonl"):
-        info_path, written = path.with_suffix(".meta.json"), path.stat().st_mtime
-        try:
-            info, ended = json.loads(info_path.read_text()), info_path.stat().st_mtime
-        except (OSError, ValueError):
-            info, ended = {}, 0
-        # A subagent sent another message goes on writing after it was marked finished.
-        over = (info.get("stoppedByUser") or info.get("finished")) and written < ended + 5
-        if over:
-            state = "stopped" if info.get("stoppedByUser") else "finished"
-        else:  # one from before the agent was restarted never got marked
-            state = "working" if alive and written > since else "stopped"
-        out.append({"id": path.stem.removeprefix("agent-"), "state": state,
+    paths = codex_subagents(log) if is_codex(log) else {
+        p.stem.removeprefix("agent-"): p for p in log.with_suffix("").glob("subagents/agent-*.jsonl")}
+    for sid, path in paths.items():
+        written = path.stat().st_mtime
+        if is_codex(log):
+            info, parsed = {"description": (codex_head(path).get("agent_path") or "").split("/")[-1]}, read_steps(path)
+            stopped = parsed["steps"] and parsed["steps"][-1]["kind"] == "note"
+            over = None if parsed["open"] or not parsed["last"] else "stopped" if stopped else "finished"
+        else:
+            info_path = path.with_suffix(".meta.json")
+            try:
+                info, ended = json.loads(info_path.read_text()), info_path.stat().st_mtime
+            except (OSError, ValueError):
+                info, ended = {}, 0
+            over = "stopped" if info.get("stoppedByUser") else "finished" if info.get("finished") else None
+            if written >= ended + 5:  # sent another message, it goes on writing after it was marked
+                over = None
+        # One from before the agent was restarted never got marked as over.
+        state = over or ("working" if alive and written > since else "stopped")
+        out.append({"id": sid, "state": state,
                     "title": info.get("description") or "Subagent", "model": info.get("model"),
                     "started": log_started(path), "ended": None if state == "working" else written,
                     "step": current_step(path) if state == "working" else None})
@@ -1865,7 +1991,7 @@ class Handler(BaseHTTPRequestHandler):
                 working = h["live"] == "working" if h and h["live"] else \
                     meta["state"] == "busy" and proc_alive(thread_agent(meta).get("proc") or "0:0")
                 meta["live"] = live_activity(meta) if working else None
-                meta["activity"] = thread_agent(meta).get("kind") == "claude" and \
+                meta["activity"] = thread_agent(meta).get("kind") in AGENT_KINDS and \
                     bool((meta.get("usage") or {}).get("session_id"))
             meta["service"] = thread_service(meta)
             meta["agent_kind"] = thread_agent(meta).get("kind")
@@ -1904,8 +2030,8 @@ class Handler(BaseHTTPRequestHandler):
         meta = load_thread(tid)
         log = path = session_log(meta) if meta else None
         if log and agent:
-            path = log.with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
-        if not log or not re.fullmatch(r"[A-Za-z0-9_-]*", agent) or not path.exists():
+            path = subagent_log(log, agent)
+        if not path:
             return self.send_json({"error": "There's no log of this agent's work."}, 404)
         try:
             live = herdr_agents(self.server.settings).get(herdr_target(meta)) if meta.get("herdr") else None

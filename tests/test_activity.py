@@ -81,6 +81,45 @@ class Activity(unittest.TestCase):
         self.log.write_text('{"type": "assistant", "message": {"content": [1]}}\n')
         self.assertIsNone(dawgd.live_activity(self.meta))
 
+    def test_codex_session_and_subagent(self):
+        self.addCleanup(setattr, dawgd, "CODEX_SESSIONS", dawgd.CODEX_SESSIONS)
+        dawgd.CODEX_SESSIONS = self.log.parent / "codex"
+        day = dawgd.CODEX_SESSIONS / "2026" / "01" / "01"
+        day.mkdir(parents=True)
+        child = SID.replace("0", "1")
+
+        def write(sid, head, *payloads):
+            rows = [{"id": sid, "session_id": SID, **head}, *payloads]
+            path = day / f"rollout-x-{sid}.jsonl"
+            path.write_text("".join(json.dumps({"timestamp": f"2026-01-01T00:00:{i:02}.000Z", "ordinal": i,
+                                                "payload": p}) + "\n" for i, p in enumerate(rows)))
+            return path
+
+        start = {"type": "task_started", "turn_id": "t"}
+        script = {"type": "custom_tool_call", "name": "exec", "call_id": "c",
+                  "input": 'await tools.exec_command({cmd:"echo \\"hi\\"","workdir":"/"})'}
+        patch = {"type": "item_completed", "item": {"type": "FileChange", "id": "f", "status": "completed", "changes": {
+            "/x/f.py": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-1\n+2\n"}}}}
+        ran = {"type": "item_completed", "item": {"type": "CommandExecution", "id": "e", "exit_code": 2}}
+        output = {"type": "custom_tool_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "hi"}]}
+        log = write(SID, {}, start, script, patch, ran, output, {"type": "task_complete"})
+        # The child's log starts with a copy of its parent's, up to ordinal 3.
+        sub = write(child, {"parent_thread_id": SID, "agent_path": "/root/look", "subagent_history_start_ordinal": 3},
+                    start, {**script, "call_id": "copied"}, start, script)
+        self.meta["agent"]["kind"] = "codex"
+
+        self.assertEqual(dawgd.session_log(self.meta), log)
+        step, = dawgd.read_steps(log)["steps"]
+        self.assertEqual((step["title"], step["input"], step["state"], step["output"]),
+                         ('echo "hi"', 'echo "hi"', "failed", "hi"))
+        self.assertEqual(step["diff"], ["@@ /x/f.py", "@@ -1 +1 @@", "-1", "+2"])
+        self.assertEqual([s["id"] for s in dawgd.read_steps(sub)["steps"]], ["c"])
+        row, = dawgd.subagents(self.meta, log, True)
+        self.assertEqual((row["id"], row["title"], row["state"], row["step"]["title"]),
+                         (child, "look", "working", 'echo "hi"'))
+        with open(log), open(sub):  # one process writes both; only the parent's is the session
+            self.assertEqual(dawgd.codex_rollout(self.meta["agent"]["proc"]), log)
+
 
 if __name__ == "__main__":
     unittest.main()
