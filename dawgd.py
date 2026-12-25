@@ -44,6 +44,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -835,6 +836,118 @@ def exit_agent(settings, meta):
                 herdr(settings, "agent", "read", pane, "--source", "visible", timeout=10)):
             herdr(settings, "agent", "send-keys", pane, "enter", timeout=10)
         time.sleep(1)
+
+
+def agent_shells(proc):
+    """Pids of the shells a Claude Code agent is running commands in, by background or not.
+
+    A pending `dawg ask -w` or `dawg inbox -w` isn't work, so it's left out.
+    """
+    shells = set()
+    for pid, (parent, _) in processes().items():
+        if parent != int(proc.split(":")[0]):
+            continue
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            continue
+        # Its other children, such as MCP servers, don't load a shell snapshot.
+        if "/shell-snapshots/" in cmd and not re.search(r"\bdawg (ask|inbox)\b.*\s-w\b", cmd, re.S):
+            shells.add(pid)
+    return shells
+
+
+def processes():
+    """{pid: (parent pid, session id)} of every live process."""
+    found = {}
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            state, parent, _, session = (d / "stat").read_text().rsplit(")", 1)[1].split()[:4]
+        except (OSError, ValueError):
+            continue
+        if state != "Z":
+            found[int(d.name)] = (int(parent), int(session))
+    return found
+
+
+def kill_shells(proc):
+    """End an agent's shells and what they're running; returns how many shells there were."""
+    shells = agent_shells(proc)
+
+    def left():
+        # Each shell leads a session. Its commands have process groups of their own, and
+        # can outlive it, but stay in that session.
+        return [pid for pid, (_, session) in processes().items() if pid in shells or session in shells]
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in left():
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+        deadline = time.time() + 2
+        while left() and time.time() < deadline:
+            time.sleep(0.2)
+    if left():
+        raise HerdrError("Some of the agent's background commands didn't stop; check its terminal.")
+    return len(shells)
+
+
+def halt_agent(settings, meta):
+    """Stop the agent's turn and its background work, keeping the session and its context.
+
+    Esc interrupts the turn in both Claude Code and Codex, but neither one's
+    background work. herdr reports Claude as working while a background agent
+    is, even when its own turn is over.
+    """
+    kind, proc, target = thread_agent(meta)["kind"], thread_agent(meta).get("proc"), herdr_target(meta)
+
+    def keys(*names):
+        herdr(settings, "agent", "send-keys", target, *names, timeout=10)
+
+    def still_working(seconds):
+        deadline = time.time() + seconds
+        while True:
+            live = herdr(settings, "agent", "get", target, timeout=5)["result"]["agent"]
+            if live["agent_status"] != "working":
+                return False
+            if time.time() > deadline:
+                return True
+            time.sleep(0.3)
+
+    launching.add(meta["id"])  # holds queued messages back until it has stopped
+    try:
+        keys("esc")
+        working, background = still_working(2), False
+        if kind == "codex":
+            if not working:
+                herdr(settings, "pane", "send-text", meta["herdr"]["pane"], "/stop", timeout=10)
+                time.sleep(0.3)
+                keys("enter")
+        elif kind == "claude":
+            if working:
+                background = True
+                # Claude Code's shortcut for stopping background agents, pressed again to confirm.
+                keys("ctrl+x", "ctrl+k")
+                time.sleep(0.5)
+                keys("ctrl+x", "ctrl+k")
+                time.sleep(1)
+            if proc and proc_alive(proc) and kill_shells(proc):
+                background = True
+                time.sleep(1)
+            # Claude Code starts a turn to report what ended.
+            if background and still_working(0):
+                keys("esc")
+            working = still_working(4)
+        if working:
+            raise HerdrError("The agent is still working; check its terminal.")
+        if background:
+            submit_prompt(settings, target, inbox_prompt(
+                kind, meta["id"], "I pressed Stop. Your background agents and commands were stopped "
+                "too, on purpose. Don't restart or resume any of that work until I ask. Set your "
+                "status to idle and wait for my next message."))
+        return background
+    finally:
+        herdr_cache["at"] = 0
+        launching.discard(meta["id"])
 
 
 def launch_agent(settings, meta, cmd, prompt):
@@ -1750,15 +1863,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "body": f"Switched to {MODES[kind][mode]} mode."})
                 return self.send_json({"ok": True})
             if op == "stop":
-                # Esc interrupts the turn in both Claude Code and Codex; the session and its
-                # context stay, and queued messages are typed in once it's idle.
                 live = herdr_agents(settings).get(herdr_target(meta))
                 if not live or live["agent_status"] != "working":
                     return self.send_json({"error": "The agent isn't working on anything."}, 409)
-                herdr(settings, "agent", "send-keys", herdr_target(meta), "esc", timeout=10)
-                herdr_cache["at"] = 0
+                if meta["id"] in launching:
+                    return self.send_json({"error": "The agent is already being stopped or started."}, 409)
+                background = halt_agent(settings, meta)
                 post(meta["id"], {"kind": "system", "from": "system",
-                                  "body": "Stopped the agent's current task."},
+                                  "body": "Stopped the agent's current task"
+                                          + (" and its background work." if background else ".")},
                      lambda m: m.update(status="idle"))
                 return self.send_json({"ok": True})
             if op == "clear":

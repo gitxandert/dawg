@@ -396,7 +396,7 @@ function renderThread() {
                         onkeydown: e => { if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer:coarse)").matches) { e.preventDefault(); sendDraft(); } },
                         oninput: e => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; }}),
         el("button", {id: "stopBtn", class: "stop", hidden: true, onclick: stopAgent,
-                      title: "Stop what the agent is doing, like pressing Esc in its terminal"}, "■ Stop"),
+                      title: "Stop what the agent is doing, including its background work"}, "■ Stop"),
         el("button", {class: "primary", onclick: sendDraft}, "Send")));
     const draft = keepDraft($("#draft"), draftKey(t.id, "msg"));
     if (draft.value) draft.style.height = draft.scrollHeight + "px";
@@ -736,7 +736,7 @@ async function clearAgent() {
 }
 
 async function stopAgent() {
-  if (!confirm("Stop what this agent is doing? It keeps its context and waits for your next message; any you've queued are typed in.")) return;
+  if (!confirm("Stop what this agent is doing, including its background work? It keeps its context and waits for your next message; any you've queued are typed in.")) return;
   try { await api("herdr", {thread: sel, op: "stop"}); await refresh(); }
   catch (e) { alert(e.message); }
 }
