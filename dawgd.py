@@ -22,7 +22,8 @@ every thread with its status, shows its messages and asks, answers asks
 inline, queues messages for the agent, mutes a thread's texts, and starts
 new agents in herdr. For agents in herdr it also shows and switches their
 mode, and mirrors menus in their terminal (such as a plan's approval) into
-the thread, where picking an option presses it in the terminal.
+the thread, where picking an option presses it in the terminal. For Claude
+agents it shows what they and their subagents are doing, step by step.
 
 Files:
   ~/.config/dawg/actions.toml   documented action keys -> fixed commands
@@ -35,6 +36,7 @@ Files:
 import argparse
 import contextlib
 import fcntl
+import functools
 import hashlib
 import hmac
 import html
@@ -50,6 +52,7 @@ import sys
 import threading
 import time
 import tomllib
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -726,6 +729,193 @@ def agent_flags(kind, model, effort):
         return (["--model", model] if model else []) + (["--effort", effort] if effort else [])
     return (["-m", model] if model else []) + \
            (["-c", f'model_reasoning_effort="{effort}"'] if effort else [])
+
+
+# ---------------------------------------------------------------- activity
+#
+# What a Claude agent and its subagents are doing, step by step, read from the
+# logs Claude Code keeps: one per session, and one per subagent in a folder
+# beside it. The format is undocumented, so callers must survive it changing.
+
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+LOG_TAIL = 16 * 1024 * 1024  # shortcut: only the end of a long log is read; page back if older steps matter
+MAX_STEPS = 150
+
+
+def session_log(meta):
+    """The log of the Claude session behind a thread, if there is one."""
+    sid = (meta.get("usage") or {}).get("session_id") or ""
+    if thread_agent(meta).get("kind") != "claude" or not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        return None
+    return next(CLAUDE_PROJECTS.glob(f"*/{sid}.jsonl"), None)
+
+
+def clip(text, limit=8000):
+    half = limit // 2
+    return text if len(text) <= limit else \
+        f"{text[:half]}\n… {len(text) - limit} characters left out …\n{text[-half:]}"
+
+
+def step_title(name, args):
+    file = Path(str(args.get("file_path") or "")).name
+    if name == "Bash":
+        return args.get("description") or " ".join(str(args.get("command", "")).split())[:120]
+    if name == "Agent":
+        return f"Start subagent: {args.get('description', '')}"
+    if name == "SubagentHandback":
+        return "Hand back the result"
+    about = file or next((str(args[k]) for k in ("description", "query", "skill", "summary", "url", "pattern")
+                          if args.get(k)), "")
+    return f"{name.split('__')[-1]} {about}".strip()[:120]
+
+
+def step_input(args):
+    for key in ("command", "file_path", "prompt", "message"):
+        if isinstance(args.get(key), str):
+            return clip(args[key])
+    return clip(json.dumps(args, indent=2)) if args else ""
+
+
+def step_diff(args, result):
+    """Changed lines, from a tool's result once it has one, else from what it was asked to write."""
+    result = result if isinstance(result, dict) else {}
+    files = (result.get("bashEditDiff") or {}).get("files") or \
+        [{"filePath": result.get("filePath"), "hunks": result.get("structuredPatch") or []}]
+    out = [line for f in files for h in f.get("hunks") or []
+           for line in (f"@@ {f['filePath']}:{h['newStart']}", *h["lines"])]
+    if not out and "file_path" in args:
+        out = [f"-{x}" for x in str(args.get("old_string") or "").splitlines()] + \
+              [f"+{x}" for x in str(args.get("new_string") or args.get("content") or "").splitlines()]
+    return out[:400] + ([f"@@ {len(out) - 400} more lines"] if len(out) > 400 else [])
+
+
+def step_output(content):
+    if isinstance(content, str):
+        return clip(content)
+    return clip("\n".join(b.get("text") or f"[{b.get('type')}]" for b in content or []))
+
+
+@functools.lru_cache(maxsize=64)
+def parse_log(path, _mtime, _size):
+    """{"steps", "open", "last", "cut"} from a log; open means its last turn hasn't ended."""
+    with open(path, "rb") as f:
+        start = max(0, f.seek(0, 2) - LOG_TAIL)
+        f.seek(start)
+        lines = f.read().splitlines()[1 if start else 0:]
+    steps, tools, turn, is_open, ts = [], {}, None, False, 0
+    for line in lines:
+        try:
+            x = json.loads(line)
+        except ValueError:  # the last line can be half-written
+            continue
+        role, msg = x.get("type"), x.get("message")
+        if role not in ("user", "assistant") or not isinstance(msg, dict):
+            continue
+        ts = datetime.fromisoformat(x["timestamp"]).timestamp()
+        content = msg.get("content") or []
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if role == "assistant":
+            turn, is_open = msg.get("id"), msg.get("stop_reason") != "end_turn"
+        else:
+            is_open = not x.get("toolEndsTurn")
+        for i, b in enumerate(content):
+            kind, step = b.get("type"), {"id": f"{x.get('uuid')}-{i}", "ts": ts}
+            if kind == "tool_use":
+                args = b.get("input") or {}
+                tools[b["id"]] = step
+                step.update(id=b["id"], kind="tool", title=step_title(b["name"], args), state="running",
+                            turn=turn, args=args, input=step_input(args), diff=step_diff(args, None), output="")
+            elif kind == "tool_result":
+                if done := tools.pop(b.get("tool_use_id"), None):
+                    done.update(state="failed" if b.get("is_error") else "done", end=ts,
+                                output=step_output(b.get("content")),
+                                diff=step_diff(done.pop("args"), x.get("toolUseResult")))
+                continue
+            elif kind == "thinking" and b.get("thinking"):  # usually withheld, so empty
+                step.update(kind="thinking", text=clip(b["thinking"]))
+            elif kind == "text" and role == "assistant":
+                step.update(kind="text", text=clip(b["text"]))
+            elif kind == "text" and b["text"].startswith("[Request interrupted"):
+                turn, is_open = None, False
+                step.update(kind="note", text="Interrupted")
+            elif kind == "text" and not x.get("isMeta") and \
+                    (x.get("origin") or {}).get("kind") in (None, "human"):
+                step.update(kind="prompt", text=clip(b["text"]))
+            else:
+                continue
+            steps.append(step)
+    for step in tools.values():  # never got a result
+        step.pop("args")
+        if step["turn"] != turn:
+            step["state"] = "stopped"
+    return {"steps": steps[-MAX_STEPS:], "open": is_open, "last": ts,
+            "cut": bool(start) or len(steps) > MAX_STEPS}
+
+
+def read_steps(path):
+    st = path.stat()
+    return parse_log(path, st.st_mtime_ns, st.st_size)
+
+
+def current_step(path):
+    """{"title", "ts"} of what an agent that's working is on, or None between turns."""
+    log = read_steps(path)
+    running = next((s for s in log["steps"] if s.get("state") == "running"), None)
+    if running:
+        return {"title": running["title"], "ts": running["ts"]}
+    # Not "Thinking…": Claude Code logs a step a few seconds after it starts.
+    return {"title": "Working…", "ts": log["last"]} if log["open"] else None
+
+
+def log_started(path):
+    with open(path, "rb") as f:
+        for line in f:
+            if ts := json.loads(line).get("timestamp"):
+                return datetime.fromisoformat(ts).timestamp()
+
+
+def proc_started(proc):
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - uptime + int(proc.split(":")[1]) / os.sysconf("SC_CLK_TCK")
+
+
+def subagents(meta, log, working):
+    """The session's subagents, running ones first, then the latest."""
+    proc, out = thread_agent(meta).get("proc"), []
+    alive = proc_alive(proc) if proc else working
+    since = proc_started(proc) if proc and alive else 0
+    for path in log.with_suffix("").glob("subagents/agent-*.jsonl"):
+        info_path, written = path.with_suffix(".meta.json"), path.stat().st_mtime
+        try:
+            info, ended = json.loads(info_path.read_text()), info_path.stat().st_mtime
+        except (OSError, ValueError):
+            info, ended = {}, 0
+        # A subagent sent another message goes on writing after it was marked finished.
+        over = (info.get("stoppedByUser") or info.get("finished")) and written < ended + 5
+        if over:
+            state = "stopped" if info.get("stoppedByUser") else "finished"
+        else:  # one from before the agent was restarted never got marked
+            state = "working" if alive and written > since else "stopped"
+        out.append({"id": path.stem.removeprefix("agent-"), "state": state,
+                    "title": info.get("description") or "Subagent", "model": info.get("model"),
+                    "started": log_started(path), "ended": None if state == "working" else written,
+                    "step": current_step(path) if state == "working" else None})
+    return sorted(out, key=lambda a: (a["state"] != "working", -(a["started"] or 0)))
+
+
+def live_activity(meta):
+    """What a working agent is on now, for its thread's live line; None if that can't be told."""
+    try:
+        log = session_log(meta)
+        if not log:
+            return None
+        step = current_step(log)
+        count = sum(a["state"] == "working" for a in subagents(meta, log, True))
+        return {"step": step, "subagents": count} if step or count else None
+    except Exception as err:  # the inbox must load even if the log format changes
+        print(f"dawgd: reading activity: {err!r}", file=sys.stderr, flush=True)
+        return None
 
 
 # ---------------------------------------------------------------- herdr
@@ -1616,6 +1806,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_file(INBOX_PAGE, "text/html; charset=utf-8")
         elif kind == "api" and arg == "state":
             self.api_state(parse_qs(urlsplit(self.path).query), scope)
+        elif kind == "api" and arg == "activity":
+            self.api_activity(parse_qs(urlsplit(self.path).query), scope)
         else:
             self.not_found()
 
@@ -1669,6 +1861,12 @@ class Handler(BaseHTTPRequestHandler):
                 # herdr sees the agent sitting at its prompt even when its last status was busy.
                 if meta["state"] == "busy" and h["live"] in ("idle", "done"):
                     meta["state"] = "idle"
+            if not scope:
+                working = h["live"] == "working" if h and h["live"] else \
+                    meta["state"] == "busy" and proc_alive(thread_agent(meta).get("proc") or "0:0")
+                meta["live"] = live_activity(meta) if working else None
+                meta["activity"] = thread_agent(meta).get("kind") == "claude" and \
+                    bool((meta.get("usage") or {}).get("session_id"))
             meta["service"] = thread_service(meta)
             meta["agent_kind"] = thread_agent(meta).get("kind")
             meta["mode_label"] = MODES.get(meta["agent_kind"], {}).get(meta.get("mode"))
@@ -1697,6 +1895,42 @@ class Handler(BaseHTTPRequestHandler):
                     x["open"] = prompt.get("pid") == x["pid"]
             out["entries"] = entries
         self.send_json(out)
+
+    def api_activity(self, query, scope):
+        """An agent's steps and its subagents; or, given a step, its input, output and diff."""
+        if scope:
+            return self.send_json({"error": "Open your inbox bookmark to do that."}, 403)
+        tid, agent, step = (query.get(k, [""])[0] for k in ("thread", "agent", "step"))
+        meta = load_thread(tid)
+        log = path = session_log(meta) if meta else None
+        if log and agent:
+            path = log.with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+        if not log or not re.fullmatch(r"[A-Za-z0-9_-]*", agent) or not path.exists():
+            return self.send_json({"error": "There's no log of this agent's work."}, 404)
+        try:
+            live = herdr_agents(self.server.settings).get(herdr_target(meta)) if meta.get("herdr") else None
+            # At a permission prompt the step is still pending, so it counts as working here.
+            working = live["agent_status"] in ("working", "blocked") if live else \
+                meta["status"] == "busy" and proc_alive(thread_agent(meta).get("proc") or "0:0")
+            parsed = read_steps(path)
+            if step:
+                found = next((s for s in parsed["steps"] if s["id"] == step and s["kind"] == "tool"), None)
+                return self.send_json({k: found[k] for k in ("input", "output", "diff")} if found else
+                                      {"error": "That step is no longer in the log's recent part."},
+                                      200 if found else 404)
+            subs = subagents(meta, log, working)
+            main = {"id": "", "title": "Main agent", "state": "working" if working else "idle",
+                    "step": current_step(log) if working else None}
+            active = next((a["state"] == "working" for a in [main, *subs] if a["id"] == agent), False)
+            steps = [{k: s[k] for k in ("id", "ts", "end", "kind", "title", "state", "text") if k in s}
+                     for s in parsed["steps"]]
+            for s in steps:
+                if s.get("state") == "running" and not active:
+                    s["state"] = "stopped"
+        except Exception as err:  # the log format isn't ours
+            print(f"dawgd: reading activity: {err!r}", file=sys.stderr, flush=True)
+            return self.send_json({"error": "Couldn't read this agent's log."}, 500)
+        self.send_json({"agents": [main, *subs], "steps": steps, "cut": parsed["cut"], "now": time.time()})
 
     def read_json(self):
         n = min(int(self.headers.get("Content-Length") or 0), 65536)
@@ -1806,8 +2040,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "This agent isn't running in herdr."}, 400)
         try:
             if op == "read":
-                out = herdr(settings, "agent", "read", herdr_target(meta), "--source", "recent-unwrapped",
-                            "--lines", "80", timeout=10)
+                # Reading history can move an idle agent's viewport, so only when it's asked for.
+                source = ["recent-unwrapped", "--lines", "200"] if data.get("history") else ["visible"]
+                out = herdr(settings, "agent", "read", herdr_target(meta), "--ansi", "--source", *source,
+                            timeout=10)
                 return self.send_json({"output": out if isinstance(out, str) else json.dumps(out)})
             if op == "keys":
                 key = data.get("key")

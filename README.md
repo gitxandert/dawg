@@ -147,6 +147,20 @@ and stops its background agents and commands, except a pending `dawg ask` or
 work, and waits for your next message; any messages you've queued are typed
 in once it's idle. If it's still working after that, the inbox says so.
 
+**Terminal** refreshes itself about once a second while it's open, so you
+can watch the agent work. **Scrollback** pauses that to read what has
+scrolled off.
+
+While a Claude agent works, a line above the message box shows its current
+step and how many subagents are running. Tap it, or **Activity**, to see
+each step as it happens, for the agent and each of its subagents; tap a step
+for its command, output and changed lines. This works for agents in a plain
+terminal too. It's read from the logs Claude Code keeps in
+`~/.claude/projects`, so a step appears a few seconds after it starts and its
+output when it ends, only the last 150 steps show, and thinking shows only when Claude Code
+records its text, which is rare. A browser that isn't signed in to the inbox
+doesn't see any of it.
+
 **Mode** shows a Claude or Codex agent's mode as its terminal footer shows
 it, and switches it: Auto, Manual, Accept edits or Plan for Claude, Default
 or Plan for Codex. dawg presses shift+tab in the agent's terminal until the
