@@ -345,12 +345,15 @@ function keepDraft(node, key) {
 function usageRows(service) {
   const u = (state.services || {})[service], levels = state.alert_levels || [];
   if (!u) return [];
-  return u.windows.filter(w => !w.resets_at || w.resets_at > state.now).map(w => {
-    const used = w.used, shown = usageMode === "used" ? used : Math.max(0, 100 - used);
+  const over = w => w.resets_at && w.resets_at <= state.now;
+  // A window that has reset shows as unused until an agent reports the next one.
+  return u.windows.filter(w => !(over(w) && w.key === "spend_limit")).map(w => {
+    const used = over(w) ? 0 : w.used, shown = usageMode === "used" ? used : Math.max(0, 100 - used);
     const level = used >= Math.max(...levels) ? "bad" : used >= Math.min(...levels) ? "warn" : "";
-    const reset = w.resets_at ? new Date(w.resets_at * 1000).toLocaleString(undefined,
+    const reset = w.resets_at && !over(w) ? new Date(w.resets_at * 1000).toLocaleString(undefined,
       w.resets_at - state.now < 86400 ? {hour: "numeric", minute: "2-digit"} : {weekday: "short", hour: "numeric"}) : "";
-    return el("div", {class: "row", title: `${Math.round(used)}% used${reset ? ", resets " + reset : ""}`},
+    return el("div", {class: "row", title: over(w) ? "Reset; no use reported since"
+      : `${Math.round(used)}% used${reset ? ", resets " + reset : ""}`},
       el("span", {}, w.label),
       el("div", {class: `bar ${level}`}, el("i", {style: `width:${Math.min(100, shown)}%`})),
       el("span", {class: level ? "hot" : ""}, `${Math.round(shown)}% ${usageMode}${reset ? " · " + reset : ""}`));

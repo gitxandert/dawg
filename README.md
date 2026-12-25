@@ -201,7 +201,8 @@ terminal.
 The inbox groups threads by service: Claude, Codex, a local model provider
 such as Ollama, or Other. Each Claude and Codex group shows that account's
 5-hour and weekly limits, as % used or % left (toggle it in the group);
-local models have no limits to show. Each thread shows its agent's model,
+local models have no limits to show. A limit that has reset shows as 0% used
+until an agent reports again. Each thread shows its agent's model,
 effort and context use, plus session cost for Claude.
 
 - Claude Code reports through its status line: `install.sh` makes

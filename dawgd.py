@@ -520,14 +520,29 @@ def window_label(minutes):
         f"{minutes // 1440} days" if minutes % 1440 == 0 else f"{minutes / 60:g} hours")
 
 
+CLAUDE_WINDOWS = {"five_hour": "5 hours", "seven_day": "Week", "spend_limit": "Spend"}
+
+
 def claude_windows(limits):
     out = []
-    for key, label in (("five_hour", "5 hours"), ("seven_day", "Week"), ("spend_limit", "Spend")):
+    for key, label in CLAUDE_WINDOWS.items():
         w = limits.get(key)
         if isinstance(w, dict) and w.get("used_percentage") is not None:
             out.append({"key": key, "label": label, "used": w["used_percentage"],
                         "resets_at": w.get("resets_at")})
     return out
+
+
+def merge_claude_windows(old, new):
+    """Update the stored windows with one session's report.
+
+    Each session reports its own copy of the limits, and leaves a window out once that copy
+    has reset, so a missing or expired window says nothing about the account's current one.
+    """
+    now = time.time()
+    merged = {w["key"]: w for w in old}
+    merged.update((w["key"], w) for w in new if not w["resets_at"] or w["resets_at"] > now)
+    return [merged[key] for key in CLAUDE_WINDOWS if key in merged]
 
 
 def codex_windows(limits):
@@ -565,6 +580,9 @@ def save_service_usage(service, windows, settings):
         fcntl.flock(lock, fcntl.LOCK_EX)
         usage = load_usage()
         usage.pop("limits", None)  # the single-service layout from before
+        if service == "claude":
+            old = usage.get("services", {}).get(service, {}).get("windows", [])
+            windows = merge_claude_windows(old, windows)
         alerts = check_alerts(usage, service, windows, settings)
         usage.setdefault("services", {})[service] = {"windows": windows, "at": time.time()}
         write_json(USAGE_FILE, usage)
