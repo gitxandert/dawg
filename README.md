@@ -1,5 +1,7 @@
 # dawg — Dispatched Alerts While Gone
 
+<img src="logo.svg" alt="dawg logo: a yellow dog with a robot eye" width="180">
+
 Lets a coding agent text you on your phone while you're away from the
 terminal, and read your replies.
 
