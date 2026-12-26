@@ -27,6 +27,8 @@ shows what Claude and Codex agents and their subagents are doing, step by step.
 
 Agents attach files to a message or ask with -f. dawg keeps a copy with the
 thread and serves it at /f/<id>/<name>, where the id is an unguessable secret.
+Files the user sends from the inbox are kept the same way, and the agent gets
+their paths with the message.
 
 Files:
   ~/.config/dawg/actions.toml   documented action keys -> fixed commands
@@ -319,6 +321,7 @@ FILE_TYPES = {
     ".pdf": ("pdf", "application/pdf"),
     ".html": ("html", "text/html; charset=utf-8"), ".htm": ("html", "text/html; charset=utf-8"),
 }
+MAX_UPLOAD = 200_000_000  # bytes, for one file sent from the inbox
 MAX_TEXT = 2_000_000  # a longer text file is a download, so opening it can't hang a phone
 
 
@@ -344,15 +347,40 @@ def check_files(args):
     return [Path(f) for f in args.file]
 
 
+def file_record(path):
+    """How a thread's log describes a file kept in it."""
+    return {"id": path.parent.name, "name": path.name, "size": path.stat().st_size, "kind": file_type(path)[0]}
+
+
+def new_file(tid, name):
+    """A path in the thread for a file about to be written there."""
+    path = files_dir(tid) / secrets.token_hex(16) / name
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def safe_name(name):
+    """An uploaded file's name, made safe to keep, and to type into an agent's terminal."""
+    name = "".join(c if c.isprintable() and c not in "/\\" else "_" for c in name).strip()
+    stem, suffix = os.path.splitext(name)
+    name = stem.encode()[:150].decode(errors="ignore") + suffix.encode()[:50].decode(errors="ignore")
+    return name if name.strip(".") else "file"
+
+
+def with_files(text, paths):
+    """A user's message as its agent gets it: the text, then where the files are."""
+    if not paths:
+        return text
+    return "\n".join([*([text, ""] if text else []), "Files from the user:", *map(str, paths)])
+
+
 def attach(tid, paths):
     """Copy files into the thread; return their log records."""
     files = []
     for src in paths:
-        fid = secrets.token_hex(16)
-        dest = files_dir(tid) / fid / src.name
-        dest.parent.mkdir(parents=True)
+        dest = new_file(tid, src.name)
         shutil.copyfile(src, dest)
-        files.append({"id": fid, "name": src.name, "size": dest.stat().st_size, "kind": file_type(dest)[0]})
+        files.append(file_record(dest))
     return files
 
 
@@ -444,20 +472,21 @@ def update_thread(tid, change):
 
 
 def preview(entry):
-    kind = entry["kind"]
+    kind, files = entry["kind"], entry.get("files")
     if kind == "text":
-        text = entry["body"]
+        text = entry.get("shown", entry["body"])
     elif kind == "ask":
         text = entry["questions"][0]["message"]
     elif kind == "prompt":
         text = entry["question"]
     elif kind == "answer":
         a = entry["answers"][0]
-        text = a["text"] if a["option"] == MESSAGE else a["option"]
+        text = a.get("shown", a["text"]) if a["option"] == MESSAGE else a["option"]
+        files = a.get("files")
     else:
         text = entry.get("body", "")
-    if entry.get("files"):
-        text = f"📎 {text or ', '.join(f['name'] for f in entry['files'])}"
+    if files:
+        text = f"📎 {text or ', '.join(f['name'] for f in files)}"
     who = "You: " if entry["from"] == "user" else ""
     return (who + " ".join(text.split()))[:140]
 
@@ -2048,6 +2077,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         kind, arg, scope = self.route()
+        if kind == "api" and arg == "upload":
+            return self.api_upload(parse_qs(urlsplit(self.path).query), scope)
         if kind == "api":
             return self.api_post(arg, scope)
         form = self.read_form()
@@ -2155,7 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
                "herdr": bool(HERDR) and not scope, "scope": scope,
                "services": load_usage().get("services") if not scope else None,
                "service_names": SERVICE_NAMES, "alert_levels": settings["usage_alerts"],
-               "page": INBOX_PAGE.stat().st_mtime}
+               "page": INBOX_PAGE.stat().st_mtime, "max_upload": MAX_UPLOAD}
         tid = scope or query.get("thread", [""])[0]
         if shown := load_thread(tid):
             actions, prompt = load_actions(), shown.get("prompt") or {}
@@ -2217,6 +2248,33 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
+    def api_upload(self, query, scope):
+        """Keep a file the user is about to send; the message that sends it names its id."""
+        tid, name = (query.get(k, [""])[0] for k in ("thread", "name"))
+        if scope and tid != scope:
+            return self.send_json({"error": "Open your inbox bookmark to do that."}, 403)
+        if not load_thread(tid):
+            return self.send_json({"error": "No such thread."}, 404)
+        left = int(self.headers.get("Content-Length") or 0)
+        if left > MAX_UPLOAD:
+            return self.send_json({"error": f"That file is over {MAX_UPLOAD // 1_000_000} MB."}, 413)
+        path = new_file(tid, safe_name(name))
+        try:
+            with open(path, "wb") as f:
+                while left:
+                    chunk = self.rfile.read(min(left, 262144))
+                    if not chunk:
+                        raise ConnectionError("the upload was cut off")
+                    f.write(chunk)
+                    left -= len(chunk)
+        except OSError as err:  # includes a lost connection
+            shutil.rmtree(path.parent, ignore_errors=True)
+            print(f"dawgd: upload: {err}", file=sys.stderr, flush=True)
+            with contextlib.suppress(OSError):
+                self.send_json({"error": "Couldn't save the file."}, 500)
+            return
+        self.send_json(file_record(path))
+
     def api_post(self, name, scope=None):
         data = self.read_json()
         settings = self.server.settings
@@ -2229,9 +2287,15 @@ class Handler(BaseHTTPRequestHandler):
         if not meta:
             return self.send_json({"error": "No such thread."}, 404)
         if name == "send":
-            text = str(data.get("text", "")).strip()
-            if not text:
+            shown = str(data.get("text", "")).strip()
+            paths = [file_by_id(str(fid)) for fid in data.get("files") or []]
+            if not all(p and p.parent.parent == files_dir(tid) for p in paths):
+                return self.send_json({"error": "A file is no longer on the server. Attach it again."}, 400)
+            if not shown and not paths:
                 return self.send_json({"error": "Write a message first."}, 400)
+            text = with_files(shown, paths)
+            # The agent gets the paths; the inbox shows the text as written, and the files.
+            extra = {"shown": shown, "files": [file_record(p) for p in paths]} if paths else {}
             # An agent waiting on a single open question gets the message as its answer.
             for rid in reversed(meta["open_asks"]):
                 req = load_request(rid)
@@ -2240,9 +2304,9 @@ class Handler(BaseHTTPRequestHandler):
                         if ask_open(rid):
                             q = req["questions"][0]["message"]
                             record_answers(rid, req, [{"question": q, "option": MESSAGE,
-                                                       "text": text, "result": None}])
+                                                       "text": text, "result": None, **extra}])
                             return self.send_json({"answered": rid})
-            post(tid, {"kind": "text", "from": "user", "body": text})
+            post(tid, {"kind": "text", "from": "user", "body": text, **extra})
             threading.Thread(target=deliver, args=(settings, tid), daemon=True).start()
             return self.send_json({"queued": True})
         if name == "answer":

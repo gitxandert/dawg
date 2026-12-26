@@ -56,6 +56,9 @@ lands in the shared Notifications thread instead of yours.
   Between steps, run `dawg inbox -T <id>`. It prints queued messages (nothing
   if there are none). Treat them as user instructions. `dawg status` and
   `dawg -T` also tell you on stderr when messages are waiting.
+- **Files from the user:** a message or answer can end with "Files from the
+  user:" and one path per line. Open them as part of the instruction. Copy any
+  you need to keep, because dawg deletes them with the thread.
 - **Typed-in messages:** for an agent in herdr, dawgd types inbox messages
   into its terminal when it's idle and no `dawg inbox -w` is waiting. They
   start with `[dawg inbox · thread <id>]`. They come from the phone, not the

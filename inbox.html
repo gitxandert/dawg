@@ -114,6 +114,11 @@ pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);padding:8px;
 .compose{display:flex;gap:8px;padding:10px 14px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--card);align-items:flex-end}
 .compose textarea{min-height:40px;max-height:160px;resize:none}
 .compose .stop{color:var(--bad);white-space:nowrap}
+.compose .clip{padding:8px 10px;flex:none}
+.picks{display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px 0;background:var(--card)} .picks:empty{display:none}
+.picks .pill{max-width:100%;padding:4px 4px 4px 10px} .picks .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .picks small{color:var(--muted);flex:none}
+.picks button{padding:4px 9px;background:none} .picks .err{width:100%}
+.msg.user .cap,.msg.user .cap a{color:inherit}
 .hint{font-size:calc(12px*var(--ts,1));color:var(--muted);padding:0 14px 6px;background:var(--card)}
 .empty{margin:auto;color:var(--muted);text-align:center;padding:20px}
 .err{color:var(--bad);font-size:calc(13px*var(--ts,1))}
@@ -278,6 +283,8 @@ let sel = new URLSearchParams(location.hash.slice(1)).get("t") || "";
 let focusRid = new URLSearchParams(location.hash.slice(1)).get("r") || "";  // a question a link points at
 let renderedThread = "", renderedSeq = {}, lastSeq = 0;
 let polling = null;
+const picks = {};  // files picked but not sent yet, by thread
+let sending = false;
 
 async function api(name, body) {
   const r = await fetch(`${BASE}/api/${name}`, {method: "POST", headers: {"Content-Type": "application/json"},
@@ -317,7 +324,7 @@ function stale(version) {
   if (pageVersion === null) pageVersion = version;
   if (version === pageVersion) return false;
   const typing = [...document.querySelectorAll("#main textarea")].some(n => n.value.trim());
-  return !typing && !document.querySelector("dialog[open]");
+  return !typing && !Object.values(picks).some(p => p.length) && !document.querySelector("dialog[open]");
 }
 
 async function refresh() {
@@ -455,8 +462,12 @@ function renderThread() {
       el("div", {class: "msgs", id: "msgs"}),
       el("button", {class: "live", id: "live", hidden: true, onclick: openActivity, title: "Watch what it's doing"}),
       el("div", {class: "hint", id: "hint"}),
+      el("div", {class: "picks", id: "picks"}),
       el("div", {class: "compose"},
+        el("input", {type: "file", id: "pick", multiple: true, hidden: true, onchange: e => { addPicks([...e.target.files]); e.target.value = ""; }}),
+        el("button", {class: "clip", title: "Attach photos or files", "aria-label": "Attach photos or files", onclick: () => $("#pick").click()}, "📎"),
         el("textarea", {id: "draft", rows: 1, placeholder: "Message",
+                        onpaste: e => { if (e.clipboardData.files.length) { e.preventDefault(); addPicks([...e.clipboardData.files]); } },
                         onkeydown: e => { if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer:coarse)").matches) { e.preventDefault(); sendDraft(); } },
                         oninput: e => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; }}),
         el("button", {id: "stopBtn", class: "stop", hidden: true, onclick: stopAgent,
@@ -464,6 +475,7 @@ function renderThread() {
         el("button", {class: "primary", onclick: sendDraft}, "Send")));
     const draft = keepDraft($("#draft"), draftKey(t.id, "msg"));
     if (draft.value) draft.style.height = draft.scrollHeight + "px";
+    renderPicks();
   }
   renderHead(t);
   const live = $("#live"), liveKey = JSON.stringify(t.live || null);
@@ -562,7 +574,7 @@ function renderEntry(x, t) {
   const meta = txt => el("div", {class: "meta"}, txt);
   if (x.kind === "text") {
     const delivered = x.from === "user" && x.seq <= t.delivered;
-    return el("div", {class: `msg ${x.from}`}, x.body, renderFiles(x.files),
+    return el("div", {class: `msg ${x.from}`}, x.shown ?? x.body, renderFiles(x.files),
               meta(clock(x.ts) + (x.from === "user" ? (delivered ? " · delivered" : " · queued") : "")));
   }
   if (x.kind === "status") {
@@ -578,8 +590,8 @@ function renderEntry(x, t) {
   }
   if (x.kind === "answer") {
     return el("div", {class: "msg user answer"},
-      x.answers.map(a => el("div", {}, a.option === "message" ? a.text : el("b", {}, a.option),
-                                   a.option !== "message" && a.text ? ` — ${a.text}` : "")),
+      x.answers.map(a => el("div", {}, a.option === "message" ? a.shown ?? a.text : el("b", {}, a.option),
+                                   a.option !== "message" && a.text ? ` — ${a.text}` : "", renderFiles(a.files))),
       meta(clock(x.ts)));
   }
   if (x.kind === "ask") return renderAsk(x, t);
@@ -797,15 +809,44 @@ function renderAsk(x, t) {
   return card;
 }
 
+// Files picked for each thread's next message: {file, id once uploaded, busy}.
+function addPicks(files) {
+  if (sending) return renderPicks("Wait for this message to send, then attach more.");
+  const big = files.filter(f => f.size > state.max_upload);
+  (picks[sel] = picks[sel] || []).push(...files.filter(f => !big.includes(f)).map(file => ({file})));
+  renderPicks(big.length ? `Too big to send (over ${Math.round(state.max_upload / 1e6)} MB): ${big.map(f => f.name).join(", ")}` : "");
+}
+function renderPicks(error) {
+  const box = $("#picks"), list = picks[sel] || [];
+  if (!box) return;
+  box.replaceChildren(...list.map(p => el("span", {class: "pill"}, el("span", {class: "n"}, p.file.name),
+    el("small", {}, p.busy ? "sending…" : fileSize(p.file.size)),
+    el("button", {title: "Remove", "aria-label": `Remove ${p.file.name}`, disabled: sending,
+                  onclick: () => { list.splice(list.indexOf(p), 1); renderPicks(); }}, "✕"))),
+    ...(error ? [el("div", {class: "err"}, error)] : []));
+}
+async function upload(tid, p) {
+  p.busy = true; renderPicks();
+  try {
+    const r = await fetch(`${BASE}/api/upload?${new URLSearchParams({thread: tid, name: p.file.name})}`, {method: "POST", body: p.file});
+    const data = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+    if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`);
+    p.id = data.id;
+  } finally { p.busy = false; }
+}
+
 async function sendDraft() {
   const ta = $("#draft");
   const text = ta.value.trim();
-  if (!text) return;
-  const tid = sel;
-  ta.disabled = true;
-  try { await api("send", {thread: tid, text}); saveDraft(draftKey(tid, "msg"), ""); ta.value = ""; ta.style.height = "auto"; await refresh(); }
-  catch (e) { $("#hint").textContent = e.message; }
-  ta.disabled = false; ta.focus();
+  const tid = sel, list = picks[tid] || [];
+  if (sending || (!text && !list.length)) return;
+  ta.disabled = sending = true;
+  let error = "";
+  try {
+    for (const p of list) if (!p.id) await upload(tid, p);
+    await api("send", {thread: tid, text, files: list.map(p => p.id)}); delete picks[tid]; saveDraft(draftKey(tid, "msg"), ""); ta.value = ""; ta.style.height = "auto"; await refresh(); }
+  catch (e) { error = e.message; }
+  ta.disabled = sending = false; renderPicks(error); ta.focus();
 }
 
 // -- herdr

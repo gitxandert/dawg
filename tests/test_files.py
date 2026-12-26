@@ -1,7 +1,9 @@
 """Run with: python3 -m unittest discover tests"""
 import contextlib
 import io
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -11,6 +13,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 from types import SimpleNamespace
 from unittest import mock
 
@@ -122,6 +125,69 @@ class Files(unittest.TestCase):
         self.attach("a.txt")
         for fid in ("0" * 32, "*", "..", "%2e%2e"):
             self.assertEqual(self.get({"id": fid})[0], 404, fid)
+
+    def api(self, call, body, prefix="m/token"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        try:
+            with urllib.request.urlopen(f"{self.base}/{prefix}/api/{call}", data) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.load(err)
+
+    def upload(self, name, data=b"hello", thread=TID):
+        return self.api(f"upload?thread={thread}&name={quote(name)}", data)
+
+    def test_user_files_reach_the_agent_as_paths(self):
+        code, f = self.upload("my photo.png", b"\x89PNG")
+        self.assertEqual((code, f["name"], f["kind"], f["size"]), (200, "my photo.png", "image", 4))
+        with mock.patch.object(dawgd, "deliver"):
+            self.assertEqual(self.api("send", {"thread": TID, "text": "See this", "files": [f["id"]]}), (200, {"queued": True}))
+        self.assertEqual(dawgd.load_thread(TID)["preview"], "You: 📎 See this")
+        entry = dawgd.take_queued(TID)[0]
+        self.assertEqual((entry["shown"], entry["files"]), ("See this", [f]))
+        text, path = dawgd.queued_text(entry).rsplit("\n", 1)
+        self.assertEqual(text, "See this\n\nFiles from the user:")
+        self.assertEqual(Path(path).read_bytes(), b"\x89PNG")
+
+    def test_a_file_alone_answers_an_open_ask(self):
+        rid = "a" * 32
+        qs = [{"message": "Got a screenshot?", "options": []}]
+        dawgd.write_json(dawgd.req_path(rid), {"id": rid, "title": "t", "questions": qs, "allow_text": True, "handoff": True,
+                                               "created": time.time(), "expires": time.time() + 60, "thread": TID})
+        dawgd.post(TID, {"kind": "ask", "from": "agent", "rid": rid, "questions": qs}, lambda m: m["open_asks"].append(rid))
+        f = self.upload("s.png")[1]
+        self.assertEqual(self.api("send", {"thread": TID, "text": "", "files": [f["id"]]})[1], {"answered": rid})
+        path = str(dawgd.file_by_id(f["id"]))
+        self.assertEqual(dawgd.load_answer(rid)["answers"][0]["text"], f"Files from the user:\n{path}")
+        self.assertEqual(dawgd.queued_text(dawgd.take_queued(TID)[0]), f"Files from the user:\n{path}")
+        self.assertEqual(dawgd.load_thread(TID)["preview"], "You: 📎 s.png")
+
+    def test_upload_names_stay_in_the_thread(self):
+        for name, kept in (("../../x.txt", ".._.._x.txt"), ("a\nrm -rf.txt", "a_rm -rf.txt"), ("..", "file"), ("", "file"),
+                           ("é" * 300 + ".jpg", "é" * 75 + ".jpg")):
+            f = self.upload(name)[1]
+            self.assertEqual(f["name"], kept)
+            self.assertEqual(dawgd.file_by_id(f["id"]).parent.parent, dawgd.files_dir(TID))
+
+    def test_upload_limits(self):
+        with mock.patch.object(dawgd, "MAX_UPLOAD", 3):
+            self.assertEqual(self.upload("a.txt")[0], 413)
+        self.assertEqual(self.upload("a.txt", thread="nope")[0], 404)
+        dawgd.new_thread("other", tid="t2")
+        key = dawgd.load_thread(TID)["key"]
+        self.assertEqual(self.api("upload?thread=t2&name=a", b"x", prefix=f"i/{key}")[0], 403)
+        other = self.upload("a.txt", thread="t2")[1]
+        self.assertEqual(self.api("send", {"thread": TID, "text": "x", "files": [other["id"]]})[0], 400)
+        self.assertEqual(dawgd.read_log(TID), [])
+
+    def test_a_cut_off_upload_leaves_nothing(self):
+        with socket.create_connection(self.base[7:].split(":")) as s:
+            s.sendall(f"POST /m/token/api/upload?thread={TID}&name=a.txt HTTP/1.0\r\nContent-Length: 10\r\n\r\nabc".encode())
+            s.shutdown(socket.SHUT_WR)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIn(b" 500 ", s.makefile("rb").readline())
+        self.assertEqual(list(dawgd.files_dir(TID).iterdir()), [])
 
     def test_deleted_with_the_thread(self):
         f = self.attach("a.txt")

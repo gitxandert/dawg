@@ -206,6 +206,10 @@ video show in the thread; Markdown, text and HTML open in a reader inside the
 inbox; PDFs open in the browser's viewer; anything else is a download. MP3,
 M4A and MP4 are the safe choices for audio and video on an iPhone.
 
+To send files to an agent, tap 📎 by the message box, or paste a picture into
+it. The agent gets each file's path with your message. A file can be up to
+200 MB.
+
 dawg copies each file when it's sent, into `~/.local/state/dawg/threads`, and
 deletes it with its thread (`thread_keep_days` in `dawgd.toml`, 30 days
 without activity by default). Files are served only by dawgd, at a link with
