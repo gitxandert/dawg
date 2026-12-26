@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 920">
   <title>dawg</title>
-  <defs><clipPath id="badge"><circle cx="460" cy="460" r="441"/></clipPath><clipPath id="dog"><path d="M350 400 C352 318 402 250 492 158 L496 306 C526 258 590 206 668 144 C640 206 602 262 588 322
+  <defs><clipPath id="badge"><circle cx="460" cy="460" r="440"/></clipPath><clipPath id="dog"><path d="M350 400 C352 318 402 250 492 158 L496 306 C526 258 590 206 668 144 C640 206 602 262 588 322
       C700 366 764 470 802 590 C824 680 890 770 1000 850 L1000 960 L606 960 C612 830 590 740 548 684 L520 640 L514 516 C486 570 452 606 406 624
       Q392 662 352 664 L312 664 Q272 662 274 616 L276 580 L362 470 Z"/></clipPath></defs>
-  <circle cx="460" cy="460" r="441.0" fill="#fff" stroke="#ffc72c" stroke-width="18"/>
-  <g clip-path="url(#badge)"><g transform="translate(460 460) scale(0.98) translate(-488 -460)">
+  <circle cx="460" cy="460" r="440" fill="#15181d"/>
+  <g clip-path="url(#badge)"><g transform="translate(460 460) scale(1) translate(-488 -460)">
     <!-- lower jaw, tongue, then the head over both -->
     <path fill="#ffc72c" d="M540 540 L424 668 Q420 730 470 738 Q520 740 580 690 Z"/>
     <path fill="#ff5a4f" d="M540 524 Q492 604 424 628 C396 672 348 722 340 826 C367 785 405 743 452 704 C480 681 507 654 528 620 Z"/>
