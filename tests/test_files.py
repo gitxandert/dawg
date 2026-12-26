@@ -42,7 +42,7 @@ class Files(unittest.TestCase):
             self.addCleanup(patch.stop)
         dawgd.new_thread("test", tid=TID)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), dawgd.Handler)
-        srv.token, srv.settings = "token", {}
+        srv.token, srv.settings = "token", {"max_output": 100}
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -162,6 +162,31 @@ class Files(unittest.TestCase):
         self.assertEqual(dawgd.load_answer(rid)["answers"][0]["text"], f"Files from the user:\n{path}")
         self.assertEqual(dawgd.queued_text(dawgd.take_queued(TID)[0]), f"Files from the user:\n{path}")
         self.assertEqual(dawgd.load_thread(TID)["preview"], "You: 📎 s.png")
+
+    def test_files_with_a_question_card_reply(self):
+        rid = "b" * 32
+        qs = [{"message": "Ship it?", "options": ["Yes", "No"]}, {"message": "Any reference?", "options": []},
+              {"message": "Anything else?", "options": ["Nope"]}]
+        dawgd.write_json(dawgd.req_path(rid), {"id": rid, "title": "t", "questions": qs, "allow_text": True, "handoff": True,
+                                               "created": time.time(), "expires": time.time() + 60, "thread": TID})
+        dawgd.post(TID, {"kind": "ask", "from": "agent", "rid": rid, "questions": qs}, lambda m: m["open_asks"].append(rid))
+        a, b = self.upload("a.png")[1], self.upload("b.pdf")[1]
+        answers = [{"option": "Yes", "text": "like this", "files": [a["id"]]},
+                   {"option": "message", "text": "", "files": [b["id"]]}, {"option": "Nope", "text": ""}]
+        body = {"thread": TID, "rid": rid, "answers": answers}
+        bad = [answers[0], {**answers[1], "files": ["0" * 32]}, answers[2]]
+        self.assertEqual(self.api("answer", {**body, "answers": bad})[0], 400)
+        self.assertEqual(self.api("answer", {**body, "answers": [answers[0], {"option": "message"}, answers[2]]})[0], 400)
+        self.assertEqual(self.api("answer", body), (200, {"answered": rid}))
+        one, two, three = dawgd.load_answer(rid)["answers"]
+        where = {f["id"]: dawgd.file_by_id(f["id"]) for f in (a, b)}
+        self.assertEqual((one["option"], one["shown"], one["files"]), ("Yes", "like this", [a]))
+        self.assertEqual(one["text"], f"like this\n\nFiles from the user:\n{where[a['id']]}")
+        self.assertEqual(two["text"], f"Files from the user:\n{where[b['id']]}")
+        self.assertEqual((three["option"], three["text"], "files" in three), ("Nope", "", False))
+        prompt = dawgd.queued_text(dawgd.take_queued(TID)[0])
+        self.assertIn(str(where[a["id"]]), prompt)
+        self.assertIn(str(where[b["id"]]), prompt)
 
     def test_upload_names_stay_in_the_thread(self):
         for name, kept in (("../../x.txt", ".._.._x.txt"), ("a\nrm -rf.txt", "a_rm -rf.txt"), ("..", "file"), ("", "file"),

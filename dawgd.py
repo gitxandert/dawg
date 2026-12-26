@@ -279,13 +279,15 @@ def check_answers(req, answers):
     out = []
     for q, a in zip(qs, answers):
         option = str(a.get("option") or "")
-        text = str(a.get("text") or "").strip() if req.get("allow_text") else ""
+        said = user_text(req["thread"], a) if req.get("allow_text") else {"text": ""}
+        if isinstance(said, str):
+            return said
         if option == MESSAGE and req.get("allow_text"):
-            if not text:
+            if not said["text"]:
                 return "Write a message first."
         elif option not in q["options"]:
             return "Pick an option for every question."
-        out.append({"question": q["message"], "option": option, "text": text, "result": None})
+        out.append({"question": q["message"], "option": option, "result": None, **said})
     return out
 
 
@@ -372,6 +374,21 @@ def with_files(text, paths):
     if not paths:
         return text
     return "\n".join([*([text, ""] if text else []), "Files from the user:", *map(str, paths)])
+
+
+def user_text(tid, data):
+    """What the user wrote and attached in the inbox, for the log; or an error string.
+
+    `text` is what the agent gets, with the files' paths. With files, `shown`
+    is the text as written, for the inbox.
+    """
+    shown = str(data.get("text") or "").strip()
+    paths = [file_by_id(str(fid)) for fid in data.get("files") or []]
+    if not all(p and p.parent.parent == files_dir(tid) for p in paths):
+        return "A file is no longer on the server. Attach it again."
+    if not paths:
+        return {"text": shown}
+    return {"text": with_files(shown, paths), "shown": shown, "files": [file_record(p) for p in paths]}
 
 
 def attach(tid, paths):
@@ -2287,15 +2304,11 @@ class Handler(BaseHTTPRequestHandler):
         if not meta:
             return self.send_json({"error": "No such thread."}, 404)
         if name == "send":
-            shown = str(data.get("text", "")).strip()
-            paths = [file_by_id(str(fid)) for fid in data.get("files") or []]
-            if not all(p and p.parent.parent == files_dir(tid) for p in paths):
-                return self.send_json({"error": "A file is no longer on the server. Attach it again."}, 400)
-            if not shown and not paths:
+            said = user_text(tid, data)
+            if isinstance(said, str):
+                return self.send_json({"error": said}, 400)
+            if not said["text"]:
                 return self.send_json({"error": "Write a message first."}, 400)
-            text = with_files(shown, paths)
-            # The agent gets the paths; the inbox shows the text as written, and the files.
-            extra = {"shown": shown, "files": [file_record(p) for p in paths]} if paths else {}
             # An agent waiting on a single open question gets the message as its answer.
             for rid in reversed(meta["open_asks"]):
                 req = load_request(rid)
@@ -2303,10 +2316,9 @@ class Handler(BaseHTTPRequestHandler):
                     with answer_lock:
                         if ask_open(rid):
                             q = req["questions"][0]["message"]
-                            record_answers(rid, req, [{"question": q, "option": MESSAGE,
-                                                       "text": text, "result": None, **extra}])
+                            record_answers(rid, req, [{"question": q, "option": MESSAGE, "result": None, **said}])
                             return self.send_json({"answered": rid})
-            post(tid, {"kind": "text", "from": "user", "body": text, **extra})
+            post(tid, {"kind": "text", "from": "user", "body": said.pop("text"), **said})
             threading.Thread(target=deliver, args=(settings, tid), daemon=True).start()
             return self.send_json({"queued": True})
         if name == "answer":
