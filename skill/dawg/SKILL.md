@@ -181,6 +181,29 @@ dawg ask -T <id> -t "<project>" -g codex --text --handoff -e 3600 "Question?" [O
 - `-e` is the expiry in seconds. Use longer (e.g. `14400`) if the user said
   they'll be gone a while.
 
+## Send a file
+
+When the user wants a document, image, recording or other file, attach it
+with `-f`. It shows in the thread, so don't email it unless they ask for
+email:
+
+```bash
+dawg ask -T <id> -t "<project>" -g claude --text -w --json -e 3600 -f /path/report.pdf "Report's ready. Anything to change?" "Looks good"
+```
+
+- Repeat `-f` for several files. In non-interactive mode, `dawg -T <id> -f
+  FILE "message"` works the same way.
+- PDF, Markdown, text, HTML, images, audio and video open on the phone.
+  Anything else, Word and Excel included, is a download, so prefer PDF or
+  Markdown for something to read.
+- Send audio as MP3 or M4A, and video as MP4. Other formats may not play on
+  an iPhone.
+- HTML must be one self-contained file.
+- dawg keeps its own copy, so send the file again if you change it. Copies are
+  deleted with the thread after about 30 days without activity.
+- The file never reaches the push server, but the message text does. Keep
+  private details out of the message.
+
 ## Several questions at once
 
 When you have more than one question, send them all in one ask, never

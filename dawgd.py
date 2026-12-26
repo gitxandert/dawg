@@ -25,15 +25,19 @@ mode, and mirrors menus in their terminal (such as a plan's approval) into
 the thread, where picking an option presses it in the terminal. It also
 shows what Claude and Codex agents and their subagents are doing, step by step.
 
+Agents attach files to a message or ask with -f. dawg keeps a copy with the
+thread and serves it at /f/<id>/<name>, where the id is an unguessable secret.
+
 Files:
   ~/.config/dawg/actions.toml   documented action keys -> fixed commands
   ~/.config/dawg/dawgd.toml     server settings (bind, port, base_url)
   ~/.config/dawg/token          secret for the standing-actions page
   ~/.local/state/dawg/          pending requests and answers
-  ~/.local/state/dawg/threads/  thread metadata and message logs
+  ~/.local/state/dawg/threads/  thread metadata, message logs and attached files
 """
 
 import argparse
+import codecs
 import contextlib
 import fcntl
 import functools
@@ -55,7 +59,7 @@ import tomllib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 CONFIG_DIR = Path.home() / ".config" / "dawg"
 STATE_DIR = Path.home() / ".local" / "state" / "dawg"
@@ -221,6 +225,7 @@ def purge_old(keep_days, thread_keep_days):
         if p.stat().st_mtime < cutoff:
             for suffix in (".json", ".log.jsonl", ".lock", ".wait"):
                 p.with_name(p.stem + suffix).unlink(missing_ok=True)
+            shutil.rmtree(files_dir(p.stem), ignore_errors=True)
 
 
 def ask_open(rid):
@@ -295,6 +300,76 @@ def thread_path(tid):
 
 def log_path(tid):
     return THREADS_DIR / f"{tid}.log.jsonl"
+
+
+def files_dir(tid):
+    return THREADS_DIR / f"{tid}.files"
+
+
+# How the inbox shows a file, and the type it's served as. Anything else is
+# text if it reads as text, and otherwise only a download.
+FILE_TYPES = {
+    ".png": ("image", "image/png"), ".jpg": ("image", "image/jpeg"), ".jpeg": ("image", "image/jpeg"),
+    ".gif": ("image", "image/gif"), ".webp": ("image", "image/webp"), ".svg": ("image", "image/svg+xml"),
+    ".mp3": ("audio", "audio/mpeg"), ".m4a": ("audio", "audio/mp4"), ".aac": ("audio", "audio/aac"),
+    ".wav": ("audio", "audio/wav"), ".flac": ("audio", "audio/flac"), ".ogg": ("audio", "audio/ogg"),
+    ".oga": ("audio", "audio/ogg"), ".opus": ("audio", "audio/ogg"),
+    ".mp4": ("video", "video/mp4"), ".m4v": ("video", "video/mp4"), ".mov": ("video", "video/quicktime"),
+    ".webm": ("video", "video/webm"),
+    ".pdf": ("pdf", "application/pdf"),
+    ".html": ("html", "text/html; charset=utf-8"), ".htm": ("html", "text/html; charset=utf-8"),
+}
+MAX_TEXT = 2_000_000  # a longer text file is a download, so opening it can't hang a phone
+
+
+def file_type(path):
+    """Return (kind, content type) for an attached file."""
+    if known := FILE_TYPES.get(path.suffix.lower()):
+        return known
+    if path.stat().st_size <= MAX_TEXT:
+        with contextlib.suppress(UnicodeDecodeError), open(path, "rb") as f:
+            head = f.read(8192)
+            codecs.getincrementaldecoder("utf-8")().decode(head)
+            if b"\0" not in head:
+                kind = "markdown" if path.suffix.lower() in (".md", ".markdown") else "text"
+                return kind, "text/plain; charset=utf-8"
+    return "file", "application/octet-stream"
+
+
+def check_files(args):
+    """The files given with -f, or exit if one can't be read."""
+    for f in args.file:
+        if not os.path.isfile(f) or not os.access(f, os.R_OK):
+            sys.exit(f"dawg: can't read {f!r}, so nothing was sent")
+    return [Path(f) for f in args.file]
+
+
+def attach(tid, paths):
+    """Copy files into the thread; return their log records."""
+    files = []
+    for src in paths:
+        fid = secrets.token_hex(16)
+        dest = files_dir(tid) / fid / src.name
+        dest.parent.mkdir(parents=True)
+        shutil.copyfile(src, dest)
+        files.append({"id": fid, "name": src.name, "size": dest.stat().st_size, "kind": file_type(dest)[0]})
+    return files
+
+
+def detach(tid, files):
+    for f in files:
+        shutil.rmtree(files_dir(tid) / f["id"], ignore_errors=True)
+
+
+def file_by_id(fid):
+    if not valid_id(fid):
+        return None
+    return next(THREADS_DIR.glob(f"*.files/{fid}/*"), None)
+
+
+def files_note(files):
+    """What a text says about its files; names stay out of the push server."""
+    return f"📎 {len(files)} file{'s' if len(files) > 1 else ''} in the inbox" if files else ""
 
 
 def valid_thread(tid):
@@ -381,6 +456,8 @@ def preview(entry):
         text = a["text"] if a["option"] == MESSAGE else a["option"]
     else:
         text = entry.get("body", "")
+    if entry.get("files"):
+        text = f"📎 {text or ', '.join(f['name'] for f in entry['files'])}"
     who = "You: " if entry["from"] == "user" else ""
     return (who + " ".join(text.split()))[:140]
 
@@ -1908,6 +1985,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in urlsplit(self.path).path.split("/") if p]
         if len(parts) == 2 and parts[0] == "r":
             return "request", parts[1], None
+        if len(parts) == 3 and parts[0] == "f":
+            return "file", parts[1], None
         if parts == ["icon.png"]:  # the home-screen icon; nothing secret
             return "icon", None, None
         if parts[:1] == ["i"] and len(parts) in (2, 4) and (meta := thread_by_key(parts[1])):
@@ -1939,6 +2018,8 @@ class Handler(BaseHTTPRequestHandler):
         kind, arg, scope = self.route()
         if kind == "request":
             self.show_request(arg)
+        elif kind == "file":
+            self.send_attachment(arg, "dl=1" in urlsplit(self.path).query)
         elif kind == "icon":
             self.send_file(ICON, "image/png")
         elif kind == "standing":
@@ -1987,6 +2068,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def send_attachment(self, fid, download):
+        """Serve an attached file, or the part asked for: iPhones only play media served in parts."""
+        path = file_by_id(fid)
+        if not path:
+            return self.not_found()
+        kind, ctype = file_type(path)
+        size = path.stat().st_size
+        start, end, code = 0, size - 1, 200
+        if m := re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or ""):
+            first, last = m.groups()
+            if first:
+                start, end, code = int(first), min(int(last or end), end), 206
+            elif last:
+                start, code = max(0, size - int(last)), 206
+            if code == 206 and start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        show = "attachment" if download or kind == "file" else "inline"
+        self.send_header("Content-Disposition", f"{show}; filename*=UTF-8''{quote(path.name, safe='')}")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if ctype.startswith(("text/html", "image/svg")):
+            # Its scripts run in an origin of their own, so they can't act as the inbox.
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-popups")
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        with contextlib.suppress(ConnectionError), open(path, "rb") as f:  # players hang up early
+            f.seek(start)
+            left = end - start + 1
+            while left and (chunk := f.read(min(left, 262144))):
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
     def send_json(self, data, code=200):
         body = json.dumps(data).encode()
@@ -2450,6 +2573,7 @@ def ask(args):
             sys.exit("dawg ask: duplicate options")
         if MESSAGE in q["options"]:
             sys.exit(f"dawg ask: {MESSAGE!r} is reserved for free-text replies")
+    paths = check_files(args)
     meta = thread_for(args)
     if args.handoff and (thread_agent(meta).get("kind") != "codex"
                          or not (meta.get("herdr") or {}).get("pane")):
@@ -2460,6 +2584,7 @@ def ask(args):
               "then ask again if you still need to.", file=sys.stderr)
         queued_hint(meta["id"])
         return 5
+    files = attach(meta["id"], paths)
     rid = secrets.token_hex(16)
     now = time.time()
     req = {"id": rid, "title": args.title, "questions": qs,
@@ -2474,6 +2599,8 @@ def ask(args):
     else:
         body = f"{first['message']}\nTap to reply" + (": " + " / ".join(first["options"]) if first["options"] else "")
     runs = sorted({o for q in qs for o in q["options"] if o in actions})
+    if files:
+        body += "\n" + files_note(files)
     if runs:
         body += f"  (runs: {', '.join(runs)})"
     if meta["muted"]:
@@ -2481,10 +2608,11 @@ def ask(args):
               file=sys.stderr)
     elif not notify(args.title, body, url=tap_link(settings, meta, rid), group=args.group):
         req_path(rid).unlink(missing_ok=True)
+        detach(meta["id"], files)
         print("dawg ask: notification not sent; nothing to wait for", file=sys.stderr)
         return 4
     post(meta["id"], {"kind": "ask", "from": "agent", "rid": rid, "questions": qs,
-                      "allow_text": args.text, "expires": req["expires"]},
+                      "allow_text": args.text, "expires": req["expires"], "files": files},
          lambda m: m["open_asks"].append(rid))
     if not args.wait:
         print(rid)
@@ -2554,11 +2682,16 @@ def queued_hint(tid):
 
 
 def send_cmd(args):
+    paths = check_files(args)
+    if not args.message and not paths:
+        sys.exit("dawg: no message (try -h)")
     meta = thread_for(args)
-    post(meta["id"], {"kind": "text", "from": "agent", "body": args.message})
+    files = attach(meta["id"], paths)
+    post(meta["id"], {"kind": "text", "from": "agent", "body": args.message, "files": files})
     if not meta["muted"]:
         url = args.url or tap_link(load_settings(), meta)
-        if not notify(args.title, args.message, url=url, group=args.group,
+        body = "\n".join(filter(None, (args.message, files_note(files))))
+        if not notify(args.title, body, url=url, group=args.group,
                       level=args.level, sound=args.sound):
             print("dawg: posted to the inbox, but the text wasn't sent", file=sys.stderr)
             return 1
@@ -2644,6 +2777,7 @@ def main():
     s.add_argument("-l", "--level")
     s.add_argument("-s", "--sound")
     s.add_argument("-u", "--url")
+    s.add_argument("-f", "--file", action="append", default=[], help="attach a file; repeat for more")
     s.add_argument("message")
     s.set_defaults(func=send_cmd)
     s = threaded("status", description="Set a thread's status, shown in the inbox.")
@@ -2676,6 +2810,7 @@ def main():
     a.add_argument("--questions", metavar="FILE",
                    help='several questions in one ask, answered one at a time: a JSON list of '
                         '{"message": ..., "options": [...]} ("-" reads stdin)')
+    a.add_argument("-f", "--file", action="append", default=[], help="attach a file; repeat for more")
     a.add_argument("message", nargs="?")
     a.add_argument("options", nargs="*")
     a.set_defaults(func=ask)

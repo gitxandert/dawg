@@ -87,6 +87,7 @@ Without a link, tapping opens ntfy rather than a browser. Bark's `-a` and
 ```bash
 dawg "build finished"                                  # one-way message
 dawg run -- make test                                  # notify when a command ends
+dawg -f report.pdf "Here's the report"                 # send a file; repeat -f for more
 dawg ask --text -w --json "Deploy now?" Yes No         # ask, wait for the reply
 dawg ask --text -w --json "What next?"                 # open question, typed reply
 dawg ask --text -w --json --questions qs.json          # several questions, one link
@@ -197,6 +198,20 @@ messages still queued for the old conversation aren't delivered to the new
 one. The new agent goes straight into away mode and asks what to work on.
 Agents in a plain terminal have no Clear, since dawg can't type into their
 terminal.
+
+### Files
+
+Agents attach files to a message or a question with `-f`. Images, audio and
+video show in the thread; Markdown, text and HTML open in a reader inside the
+inbox; PDFs open in the browser's viewer; anything else is a download. MP3,
+M4A and MP4 are the safe choices for audio and video on an iPhone.
+
+dawg copies each file when it's sent, into `~/.local/state/dawg/threads`, and
+deletes it with its thread (`thread_keep_days` in `dawgd.toml`, 30 days
+without activity by default). Files are served only by dawgd, at a link with
+its own secret, so your phone has to be on your tailnet to open one. The push
+server gets the message and the number of files, not their names or contents.
+HTML and SVG files are sandboxed, so scripts in them can't act as the inbox.
 
 ### Models and usage
 

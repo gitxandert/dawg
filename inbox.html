@@ -9,6 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">  <!-- this page's address holds the inbox token -->
 <link rel="apple-touch-icon" href="/icon.png">
 <link rel="icon" type="image/png" href="/icon.png">
 <title>dawg inbox</title>
@@ -101,6 +102,12 @@ body{display:flex;flex-direction:column;height:100dvh}
 .md p{margin:6px 0} .md ul,.md ol{margin:6px 0;padding-left:22px} .md li{margin:2px 0}
 .md code{font:calc(12px*var(--ts,1)) ui-monospace,Menlo,monospace;background:var(--bubble);padding:1px 4px;border-radius:4px}
 .md pre code{background:none;padding:0} .md blockquote{margin:6px 0;padding-left:10px;border-left:3px solid var(--line);color:var(--muted)}
+.md table{border-collapse:collapse} .md .tbl{overflow-x:auto;margin:6px 0} .md th,.md td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+.md a{color:var(--accent)} .md hr{border:0;border-top:1px solid var(--line);margin:12px 0}
+.files{display:flex;flex-direction:column;gap:6px;margin:6px 0 2px;white-space:normal}
+.files img,.files video{display:block;max-width:100%;max-height:50vh;border-radius:9px} .files audio{display:block;width:min(420px,72vw);max-width:100%}
+.file{display:flex;gap:8px;align-items:center;width:100%;text-align:left;text-decoration:none;color:var(--fg);background:var(--bubble);border-radius:9px;padding:8px 12px}
+.file .n{flex:1;min-width:0;overflow-wrap:anywhere} .file small,.cap{color:var(--muted);font-size:calc(12px*var(--ts,1))} .cap a{color:var(--accent)}
 .thead select{width:auto;padding:2px 8px;border-radius:12px;font-size:calc(13px*var(--ts,1));background:var(--bubble);border:0}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);padding:8px;border-radius:8px;font-size:calc(12px*var(--ts,1));margin:6px 0 0}
 .ok{color:var(--ok)} .bad{color:var(--bad)}
@@ -117,8 +124,11 @@ dialog label{display:block;font-size:calc(13px*var(--ts,1));color:var(--muted);m
 dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
 #termOut{flex:0 1 55vh;min-height:6em;overflow:auto;font:calc(12px*var(--ts,1))/1.3 ui-monospace,Menlo,monospace;margin:0;background:#111;color:#ddd}
 #termOut div{min-height:1.3em} #termOut .rule{white-space:pre;overflow:hidden}
-#termDlg,#actDlg{width:min(900px,96vw);max-height:calc(100dvh - 16px)}
-#termDlg[open],#actDlg[open]{display:flex;flex-direction:column}  /* the output shrinks, so Done stays on screen */
+#termDlg,#actDlg,#fileDlg{width:min(900px,96vw);max-height:calc(100dvh - 16px)}
+#termDlg[open],#actDlg[open],#fileDlg[open]{display:flex;flex-direction:column}  /* the output shrinks, so Done stays on screen */
+#fileDlg h2{overflow-wrap:anywhere} #fileOut{flex:0 1 auto;min-height:6em;overflow:auto;overscroll-behavior:contain}
+#fileOut .md{background:none;padding:0;margin:0;max-height:none;overflow-wrap:anywhere} #fileOut pre{margin:0} #fileOut iframe{display:block;width:100%;height:70dvh;border:0;border-radius:8px;background:#fff}
+#fileDlg .row a{text-decoration:none;border-radius:9px;padding:8px 12px;background:var(--bubble);color:var(--fg)}
 .live{display:flex;gap:8px;align-items:center;text-align:left;border-radius:0;background:var(--card);border-top:1px solid var(--line);padding:8px 14px;font-size:calc(13px*var(--ts,1))}
 .live[hidden]{display:none} .live .dot{margin:0;width:8px;height:8px}
 .live .what{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .live .t,.live .n{color:var(--muted);flex:none}
@@ -232,6 +242,12 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-w
   <div style="display:flex;gap:6px"><input id="termText"><button id="termSend">Send</button></div>
   <div class="err" id="termErr"></div>
   <div class="row"><button id="termHistory">Scrollback</button><button id="termClose" class="primary">Done</button></div>
+</dialog>
+
+<dialog id="fileDlg">
+  <h2 id="fileName"></h2>
+  <div id="fileOut"></div>
+  <div class="row"><a id="fileOpen" target="_blank" rel="noreferrer">Open in browser</a><a id="fileSave">Download</a><button id="fileClose" class="primary">Done</button></div>
 </dialog>
 
 <dialog id="actDlg">
@@ -546,7 +562,7 @@ function renderEntry(x, t) {
   const meta = txt => el("div", {class: "meta"}, txt);
   if (x.kind === "text") {
     const delivered = x.from === "user" && x.seq <= t.delivered;
-    return el("div", {class: `msg ${x.from}`}, x.body,
+    return el("div", {class: `msg ${x.from}`}, x.body, renderFiles(x.files),
               meta(clock(x.ts) + (x.from === "user" ? (delivered ? " · delivered" : " · queued") : "")));
   }
   if (x.kind === "status") {
@@ -571,21 +587,92 @@ function renderEntry(x, t) {
   return el("div", {class: "sys"}, x.kind);
 }
 
-// A small Markdown renderer for plans: headings, lists, code, quotes, emphasis.
-// Everything is escaped first, so the plan's text can't add markup of its own.
+// -- files an agent attached
+
+const fileUrl = f => `/f/${f.id}/${encodeURIComponent(f.name)}`;
+const fileSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+
+function renderFiles(files) {
+  if (!files || !files.length) return null;
+  return el("div", {class: "files"}, files.map(f => {
+    const url = fileUrl(f), tab = {href: url, target: "_blank", rel: "noreferrer"};
+    const caption = el("div", {class: "cap"}, `${f.name} · ${fileSize(f.size)} · `, el("a", {href: url + "?dl=1", download: f.name}, "Download"));
+    if (f.kind === "image") return el("div", {}, el("a", tab, el("img", {src: url, alt: f.name, onload: keepBottom})), caption);
+    if (f.kind === "audio") return el("div", {}, el("audio", {src: url, controls: true, preload: "metadata"}), caption);
+    if (f.kind === "video") return el("div", {}, el("video", {src: url, controls: true, playsinline: true, preload: "metadata", onloadedmetadata: keepBottom}), caption);
+    const label = [el("span", {}, "📄"), el("span", {class: "n"}, f.name), el("small", {}, fileSize(f.size))];
+    if (f.kind === "pdf") return el("a", {class: "file", ...tab}, label);
+    if (f.kind === "file") return el("a", {class: "file", href: url + "?dl=1", download: f.name}, label);
+    return el("button", {class: "file", onclick: () => openFile(f)}, label);
+  }));
+}
+// A picture gets its height after the thread scrolled to its end; stay there if that's where we were.
+function keepBottom(e) {
+  const box = $("#msgs"), h = e.target.offsetHeight;
+  if (box && box.scrollHeight - box.scrollTop - box.clientHeight < h + 60) box.scrollTop = box.scrollHeight;
+}
+
+async function openFile(f) {
+  const out = $("#fileOut"), url = fileUrl(f);
+  $("#fileName").textContent = f.name;
+  $("#fileOpen").href = url; $("#fileSave").href = url + "?dl=1"; $("#fileSave").download = f.name;
+  $("#fileDlg").dataset.id = f.id;
+  // Sandboxed, so a page an agent made can't act as the inbox.
+  out.replaceChildren(f.kind === "html" ? el("iframe", {sandbox: "allow-scripts allow-popups", src: url, title: f.name}) : "Loading…");
+  $("#fileDlg").showModal();
+  if (f.kind === "html") return;
+  let node;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(r.status === 404 ? "This file is no longer on the server." : `HTTP ${r.status}`);
+    const text = await r.text();
+    node = f.kind === "markdown" ? markdown(text) : el("pre", {}, text);
+  } catch (e) { node = el("div", {class: "err"}, e.message); }
+  if ($("#fileDlg").dataset.id === f.id) { out.replaceChildren(node); out.scrollTop = 0; }
+}
+$("#fileClose").onclick = () => $("#fileDlg").close();
+$("#fileDlg").addEventListener("close", () => { if (!$("#fileDlg").open) $("#fileOut").replaceChildren(); });
+
+// A small Markdown renderer for plans and documents: headings, lists, tables, code, quotes,
+// links, emphasis. Everything is escaped first, so the text can't add markup of its own.
 function markdown(src) {
   const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const inline = t => esc(t)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+  // Code and links are set aside while emphasis is applied, so it can't touch them.
+  const inline = t => {
+    const kept = [], keep = h => `\u0000${kept.push(h) - 1}\u0000`;
+    const link = (url, label) => keep(`<a href="${url.replace(/"/g, "%22")}" target="_blank" rel="noreferrer">${label}</a>`);
+    let s = esc(t.replace(/\u0000/g, ""))
+      .replace(/`([^`]+)`/g, (_, c) => keep(`<code>${c}</code>`))
+      .replace(/!?\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))*)[^)]*\)/g, (_, label, url) => /^(https?:|mailto:)/i.test(url) ? link(url, label) : label)
+      .replace(/https?:\/\/(?:(?!&lt;|&gt;)[^\s\u0000"|])*[^\s\u0000"|.,;:!?)*_&]/g, u => link(u, u))
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
-    .replace(/(^|[^\w*])[*_]([^*_\s][^*_]*?)[*_](?=$|[^\w*])/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    .replace(/(^|[^\w*])[*_]([^*_\s][^*_]*?)[*_](?=$|[^\w*])/g, "$1<i>$2</i>");
+    while (/\u0000/.test(s)) s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => kept[n]);
+    return s;
+  };
+  // A list's items in order, each with its indent; deeper ones nest in the item above them.
+  const listHtml = items => {
+    let html = "", tag = "";
+    for (let i = 0; i < items.length;) {
+      const x = items[i];
+      let j = i + 1;
+      while (j < items.length && items[j].indent > x.indent + 1) j++;
+      if (x.tag !== tag) {
+        html += (tag && `</${tag}>`) + (x.tag === "ol" ? `<ol start="${x.n}">` : "<ul>");
+        tag = x.tag;
+      }
+      html += `<li>${inline(x.text)}${listHtml(items.slice(i + 1, j))}</li>`;
+      i = j;
+    }
+    return html + (tag && `</${tag}>`);
+  };
+  const cells = row => row.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, "|"));
   const out = [], lines = src.replace(/\r/g, "").split("\n");
   let list = null, para = [];
   const flush = () => {
     if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`);
     para = [];
-    if (list) out.push(`<${list.tag}>${list.items.map(i => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`);
+    if (list) out.push(listHtml(list));
     list = null;
   };
   for (let i = 0; i < lines.length; i++) {
@@ -598,17 +685,23 @@ function markdown(src) {
       out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
     } else if ((m = line.match(/^(#{1,6})\s+(.*)/))) {
       flush(); const n = Math.min(m[1].length, 4); out.push(`<h${n}>${inline(m[2])}</h${n}>`);
-    } else if ((m = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)/))) {
-      const tag = /\d/.test(m[1]) ? "ol" : "ul";
-      if (para.length || (list && list.tag !== tag)) flush();
-      list = list || {tag, items: []};
-      list.items.push(m[2]);
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flush(); out.push("<hr>");
+    } else if (line.includes("|") && /-/.test(lines[i + 1] || "") && /^\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$/.test(lines[i + 1])) {
+      flush();
+      const row = (tag, l) => `<tr>${cells(l).map(c => `<${tag}>${inline(c)}</${tag}>`).join("")}</tr>`;
+      let rows = row("th", line);
+      for (i++; i + 1 < lines.length && lines[i + 1].includes("|"); i++) rows += row("td", lines[i + 1]);
+      out.push(`<div class="tbl"><table>${rows}</table></div>`);
+    } else if ((m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)/))) {
+      if (!list) { flush(); list = []; }
+      list.push({indent: m[1].replace(/\t/g, "    ").length, tag: /\d/.test(m[2]) ? "ol" : "ul", n: parseInt(m[2]), text: m[3]});
     } else if ((m = line.match(/^>\s?(.*)/))) {
       flush(); out.push(`<blockquote>${inline(m[1])}</blockquote>`);
     } else if (!line.trim()) {
-      flush();
+      if (!list) flush();  // items may have blank lines between them
     } else if (list && /^\s+\S/.test(line)) {
-      list.items[list.items.length - 1] += " " + line.trim();
+      list[list.length - 1].text += " " + line.trim();
     } else {
       if (list) flush();
       para.push(line.trim());
@@ -696,6 +789,7 @@ function renderAsk(x, t) {
     card.append(el("div", {class: "row"}, el("button", {class: "primary", onclick: () =>
       submit(picks.map(p => p.option ? p : {option: "message", text: p.text}))}, "Send answers")));
   }
+  if (x.files && x.files.length) card.prepend(renderFiles(x.files));
   card.append(err);
   const status = x.answers ? "answered" : x.open ? `expires ${clock(x.expires)}`
     : x.expires * 1000 > Date.now() ? "closed: the agent moved on" : "expired";

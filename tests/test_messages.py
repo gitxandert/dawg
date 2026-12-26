@@ -62,7 +62,7 @@ class Messages(unittest.TestCase):
     def ask(self):
         args = SimpleNamespace(cmd="ask", thread=TID, title="t", message="Start part 2?", options=[],
                                questions=None, text=True, wait=False, handoff=False, json=True,
-                               expires=60, group=None)
+                               expires=60, group=None, file=[])
         err = io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             return dawgd.ask(args), err.getvalue()
